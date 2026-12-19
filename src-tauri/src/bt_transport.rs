@@ -12,8 +12,8 @@ mod win_bt {
     use windows_sys::Win32::Networking::WinSock::{
         closesocket, connect, getsockopt, ioctlsocket, recv, select, send, setsockopt, socket,
         WSAGetLastError, WSAStartup, FD_SET, FIONBIO, INVALID_SOCKET, SOCKADDR, SOCKET,
-        SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_SNDTIMEO, TIMEVAL, WSADATA,
-        WSAEWOULDBLOCK,
+        SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_RCVTIMEO, SO_SNDTIMEO, TIMEVAL,
+        WSADATA, WSAEINPROGRESS, WSAEWOULDBLOCK,
     };
 
     const AF_BTH: u16 = 32;
@@ -37,12 +37,14 @@ mod win_bt {
     }
 
     static WSA_INIT: Once = Once::new();
+    static mut WSA_OK: bool = false;
 
-    fn ensure_wsa() {
+    fn ensure_wsa() -> bool {
         WSA_INIT.call_once(|| unsafe {
             let mut wsa: WSADATA = zeroed();
-            let _ = WSAStartup(0x0202, &mut wsa);
+            WSA_OK = WSAStartup(0x0202, &mut wsa) == 0;
         });
+        unsafe { WSA_OK }
     }
 
     #[derive(Debug, Clone)]
@@ -157,6 +159,8 @@ mod win_bt {
                     closesocket(s);
                 }
             }
+            self.device_mac = None;
+            self.device_name = None;
         }
 
         /// Connect to an actively connected (or optionally paired) AKG N9 via Win32 RFCOMM SPP (`Airoha_APP`).
@@ -164,7 +168,9 @@ mod win_bt {
             if self.sock.is_some() {
                 return true;
             }
-            ensure_wsa();
+            if !ensure_wsa() {
+                return false;
+            }
 
             let candidates = find_akg_bt_devices();
             let target = candidates
@@ -180,7 +186,7 @@ mod win_bt {
                     return false;
                 }
 
-                // Put socket in non-blocking mode for bounded connect timeout (2.0s)
+                // Put socket in non-blocking mode for bounded connect timeout (2.2s)
                 let mut nonblocking: u32 = 1;
                 let _ = ioctlsocket(s, FIONBIO, &mut nonblocking);
 
@@ -199,45 +205,55 @@ mod win_bt {
 
                 let mut connected_ok = rc == 0;
                 if !connected_ok {
-                    // Wait up to 2200ms for async non-blocking RFCOMM connect to complete
-                    let mut write_fds: FD_SET = zeroed();
-                    write_fds.fd_count = 1;
-                    write_fds.fd_array[0] = s;
-                    let mut err_fds: FD_SET = zeroed();
-                    err_fds.fd_count = 1;
-                    err_fds.fd_array[0] = s;
-                    let tv = TIMEVAL {
-                        tv_sec: 2,
-                        tv_usec: 200_000,
-                    };
-                    let sel = select(0, std::ptr::null_mut(), &mut write_fds, &mut err_fds, &tv);
-                    if sel > 0 && write_fds.fd_count > 0 && err_fds.fd_count == 0 {
-                        let mut so_err: i32 = 0;
-                        let mut so_len: i32 = size_of::<i32>() as i32;
-                        let gok = getsockopt(
-                            s,
-                            SOL_SOCKET,
-                            SO_ERROR,
-                            (&mut so_err as *mut i32) as *mut u8,
-                            &mut so_len,
-                        );
-                        if gok == 0 && so_err == 0 {
-                            connected_ok = true;
+                    let err = WSAGetLastError();
+                    if err == WSAEWOULDBLOCK || err == WSAEINPROGRESS {
+                        // Wait up to 2200ms for async non-blocking RFCOMM connect to complete
+                        let mut write_fds: FD_SET = zeroed();
+                        write_fds.fd_count = 1;
+                        write_fds.fd_array[0] = s;
+                        let mut err_fds: FD_SET = zeroed();
+                        err_fds.fd_count = 1;
+                        err_fds.fd_array[0] = s;
+                        let tv = TIMEVAL {
+                            tv_sec: 2,
+                            tv_usec: 200_000,
+                        };
+                        let sel = select(0, std::ptr::null_mut(), &mut write_fds, &mut err_fds, &tv);
+                        if sel > 0 && write_fds.fd_count > 0 && err_fds.fd_count == 0 {
+                            let mut so_err: i32 = 0;
+                            let mut so_len: i32 = size_of::<i32>() as i32;
+                            let gok = getsockopt(
+                                s,
+                                SOL_SOCKET,
+                                SO_ERROR,
+                                (&mut so_err as *mut i32) as *mut u8,
+                                &mut so_len,
+                            );
+                            if gok == 0 && so_err == 0 {
+                                connected_ok = true;
+                            }
                         }
                     }
                 }
 
                 if connected_ok {
                     // Restore blocking mode after bounded non-blocking connect so large PEQ frames
-                    // cannot falsely fail with WSAEWOULDBLOCK, and apply a bounded send timeout.
+                    // cannot falsely fail with WSAEWOULDBLOCK, and apply bounded send/recv timeouts.
                     let mut blocking: u32 = 0;
                     let _ = ioctlsocket(s, FIONBIO, &mut blocking);
-                    let snd_timeout_ms: u32 = 800;
+                    let io_timeout_ms: u32 = 800;
                     let _ = setsockopt(
                         s,
                         SOL_SOCKET,
                         SO_SNDTIMEO,
-                        (&snd_timeout_ms as *const u32) as *const u8,
+                        (&io_timeout_ms as *const u32) as *const u8,
+                        size_of::<u32>() as i32,
+                    );
+                    let _ = setsockopt(
+                        s,
+                        SOL_SOCKET,
+                        SO_RCVTIMEO,
+                        (&io_timeout_ms as *const u32) as *const u8,
                         size_of::<u32>() as i32,
                     );
                     self.sock = Some(s);
@@ -314,7 +330,7 @@ mod win_bt {
                     let err = unsafe { WSAGetLastError() };
                     if err == WSAEWOULDBLOCK && Instant::now() < send_deadline {
                         let rem = send_deadline.saturating_duration_since(Instant::now());
-                        let wait_us = (rem.as_micros() as i32).clamp(5_000, 40_000);
+                        let wait_us = rem.as_micros().clamp(5_000, 40_000) as i32;
                         let ready = unsafe {
                             let mut wfds: FD_SET = zeroed();
                             wfds.fd_count = 1;
@@ -339,8 +355,8 @@ mod win_bt {
                 sent += n as usize;
             }
 
-            let res = collect_race_response(target_race_id, timeout_ms, start, |rem, buf| {
-                let wait_us = (rem.as_micros() as i32).clamp(5_000, 40_000);
+            let res = collect_race_response(race_cmd, target_race_id, timeout_ms, start, |rem, buf| {
+                let wait_us = rem.as_micros().clamp(5_000, 40_000) as i32;
                 let ready = unsafe {
                     let mut rfds: FD_SET = zeroed();
                     rfds.fd_count = 1;

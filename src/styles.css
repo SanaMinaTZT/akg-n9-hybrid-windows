@@ -619,7 +619,18 @@ button:disabled {
 .inline-toggle input,
 .switch-wrap input,
 .flyout-toggle-item input {
-  display: none;
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.inline-toggle input:focus-visible + .switch-ui,
+.switch-wrap input:focus-visible + .switch-ui,
+.flyout-toggle-item input:focus-visible + .switch-ui {
+  outline: 2px solid #f5a623;
+  outline-offset: 2px;
 }
 
 .switch-ui {

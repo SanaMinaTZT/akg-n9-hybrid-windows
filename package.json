@@ -1,6 +1,6 @@
 {
   "name": "akg-n9-hybrid-windows",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Open-source Windows Studio Console for AKG N9 Hybrid over 2.4GHz USB-C Dongle & native Windows Bluetooth RFCOMM (Airoha RACE)",
   "type": "module",
   "scripts": {

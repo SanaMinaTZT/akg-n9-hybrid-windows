@@ -1,10 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AlertCircle, ArrowRight, Lock, Radio, Settings } from 'lucide-react';
 import akgBlack from '../assets/akg_n9_black.png';
 import akgWhite from '../assets/akg_n9_white.png';
 import { DICT, Lang } from '../i18n';
-import { AKG_N9_PRESETS, DeviceState } from '../types';
+import { AKG_N9_PRESETS, DEFAULT_CAPABILITIES, DeviceState } from '../types';
 import { EqCurve } from './EqCurve';
 
 interface TrayFlyoutProps {
@@ -21,9 +21,26 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
   onDragStateChange,
 }) => {
   const t = DICT[lang];
+  const caps = state.capabilities ?? DEFAULT_CAPABILITIES;
   const headphoneImg = state.color === 'white' ? akgWhite : akgBlack;
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const isRangeCommitKey = (key: string) =>
+    key === 'ArrowLeft' ||
+    key === 'ArrowRight' ||
+    key === 'ArrowUp' ||
+    key === 'ArrowDown' ||
+    key === 'Home' ||
+    key === 'End' ||
+    key === 'PageUp' ||
+    key === 'PageDown';
 
   const activeGains =
     state.eqGains && state.eqGains.length === 10
@@ -59,7 +76,9 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
               <Radio size={11} className="amber-text" />
               <span>
                 {state.headsetConnected
-                  ? `${state.connectionMode === 'bluetooth' ? 'BT' : '2.4GHz'} • ${state.battery ?? '--'}%`
+                  ? `${state.connectionMode === 'bluetooth' ? 'BT' : '2.4GHz'} • ${
+                      state.battery !== null ? `${state.battery}%` : '--'
+                    }`
                   : t.flyoutWaiting}
               </span>
               <span className={`mini-dot ${state.headsetConnected ? 'on' : ''}`} />
@@ -118,7 +137,11 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
             }}
             onPointerCancel={() => onDragStateChange(false)}
             onBlur={() => onDragStateChange(false)}
-            onKeyUp={(e) => commitLevel(Number((e.target as HTMLInputElement).value))}
+            onKeyUp={(e) => {
+              if (isRangeCommitKey(e.key)) {
+                commitLevel(Number((e.target as HTMLInputElement).value));
+              }
+            }}
             className="studio-range"
           />
           <span className="mono-val">{state.ancLevel}</span>
@@ -146,10 +169,11 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
 
       {/* 2x2 Quick Toggles */}
       <div className="flyout-toggle-grid">
-        <label className="flyout-toggle-item">
+        <label className={`flyout-toggle-item ${!caps.hiRes ? 'cap-disabled' : ''}`}>
           <span>{t.hiResShort}</span>
           <input
             type="checkbox"
+            disabled={!caps.hiRes}
             checked={state.hiResAudio}
             onChange={(e) => runCmd('set_hires_audio', { enabled: e.target.checked })}
           />

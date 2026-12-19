@@ -53,7 +53,7 @@ Full local feature parity with the official AKG Headphones mobile app (excluding
 ## Tested Hardware, Beta Notice &amp; Feedback
 
 - **Verified on**: AKG N9 Hybrid (Global/AU unit) · Headset FW **`v3.9.0`** · 2.4GHz Dongle FW **`0.3.4`** · Windows 11 x64 — **both 2.4GHz USB-C HID and native Windows Bluetooth RFCOMM** tested live end-to-end (read + write + readback). See full per-module verification records in [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md).
-- Because hardware verification has currently been performed on one unit &amp; firmware combination, **`v0.2.1-beta`** is published as a **Pre-release**.
+- Because hardware verification has currently been performed on one unit &amp; firmware combination, **`v0.2.2-beta`** is published as a **Pre-release**.
 - **Feedback Channels**:
   - **Report a Bug**: [Open a Bug Report](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=bug_report.yml)
   - **Firmware Compatibility &amp; Feature Requests**: [Submit Compatibility / Feature Report](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=firmware_compat.yml)

@@ -6,7 +6,7 @@ pub const RACE_CMD_NEED_RESP: u8 = 0x5A;
 pub const RACE_RESPONSE: u8 = 0x5B;
 pub const RACE_INDICATION: u8 = 0x5D;
 
-// Verified Airoha AB1585 / Harman RACE IDs for AKG N9 Hybrid (PID 0x20D8 Global / 0x20D9 CN)
+// Verified Airoha AB1585 / Harman RACE IDs for AKG N9 Hybrid (PID 0x20D9 2.4GHz Dongle / 0x20D8 USB-C)
 pub const RACE_GET_COLOR_INDEX: u16 = 0x000E;     // 14: MID / Color index (0x5D indication)
 pub const RACE_SET_3D_SPATIAL: u16 = 0x0012;      // 18
 pub const RACE_GET_3D_SPATIAL: u16 = 0x0013;      // 19
@@ -29,6 +29,7 @@ pub const RACE_SET_SMART_TALK: u16 = 0x0061;      // 97
 pub const RACE_GET_PERSONIFI: u16 = 0x0062;       // 98
 pub const RACE_SET_PERSONIFI: u16 = 0x0063;       // 99
 pub const RACE_GET_MIC_GAIN: u16 = 0x0064;        // 100
+#[cfg(test)]
 pub const RACE_SET_MIC_GAIN: u16 = 0x0065;        // 101
 pub const RACE_GET_PAIRED_BT_LIST: u16 = 0x0066;  // 102: Paired & connected BT devices list
 pub const RACE_GET_SILENT_NOW: u16 = 0x0068;      // 104
@@ -247,6 +248,10 @@ pub fn preset_gains_for_category(category_id: i32) -> [f32; 10] {
 }
 
 pub fn build_race_cmd(race_id: u16, payload: &[u8]) -> Vec<u8> {
+    assert!(
+        payload.len() <= u16::MAX as usize - 2,
+        "RACE payload exceeds u16 length"
+    );
     let body_len = (2 + payload.len()) as u16;
     let mut pkt = Vec::with_capacity(6 + payload.len());
     pkt.push(RACE_CHANNEL);
@@ -272,13 +277,34 @@ pub fn is_final_race_frame(target_race_id: u16, frame: &RaceFrame) -> bool {
         || target_race_id == RACE_FOTA_GET_VERSION
     {
         frame.frame_type == RACE_INDICATION
+    } else if target_race_id == RACE_GET_AUDIO_SOURCE {
+        frame.frame_type == RACE_RESPONSE || frame.frame_type == RACE_INDICATION
     } else {
-        true
+        frame.frame_type == RACE_RESPONSE
+    }
+}
+
+/// Verify a received RACE frame matches the outgoing command's module/sub-command ID
+/// for multiplexed opcodes (`0x0900`, `0x0901`, `0x2C82`, `0x2C83`, `0x1101`).
+pub fn frame_matches_cmd(race_cmd: &[u8], target_race_id: u16, frame: &RaceFrame) -> bool {
+    if frame.race_id != target_race_id {
+        return false;
+    }
+    let Some(&sub) = race_cmd.get(6) else {
+        return true;
+    };
+    match target_race_id {
+        RACE_MMI_SET_ENUM | RACE_MMI_GET_ENUM => frame.payload.first() == Some(&sub),
+        RACE_SET_MMI_COMMON_CFG | RACE_GET_MMI_COMMON_CFG | RACE_SEND_KEY_EVENT => {
+            frame.payload.get(1) == Some(&sub)
+        }
+        _ => true,
     }
 }
 
 /// Shared RACE response collector used by both 2.4GHz USB HID and Windows Bluetooth RFCOMM.
 pub fn collect_race_response<F>(
+    race_cmd: &[u8],
     target_race_id: u16,
     timeout_ms: u64,
     start: std::time::Instant,
@@ -288,6 +314,8 @@ where
     F: FnMut(std::time::Duration, &mut [u8]) -> ReadChunk,
 {
     let mut raw_stream = Vec::new();
+    let mut frames = Vec::new();
+    let mut consumed = 0usize;
     let mut latency_ms = 0u32;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let mut buf = [0u8; 512];
@@ -299,14 +327,19 @@ where
             ReadChunk::Idle => continue,
             ReadChunk::Data(n) => {
                 raw_stream.extend_from_slice(&buf[..n]);
-                let frames = parse_race_frames(&raw_stream);
-                for f in &frames {
-                    if f.race_id == target_race_id {
-                        if latency_ms == 0 {
-                            latency_ms = start.elapsed().as_millis() as u32;
-                        }
-                        if is_final_race_frame(target_race_id, f) {
-                            return Ok((frames, raw_stream, latency_ms));
+                let (new_frames, next_offset) =
+                    parse_race_frames_with_offset(&raw_stream[consumed..]);
+                consumed += next_offset;
+                if !new_frames.is_empty() {
+                    frames.extend(new_frames);
+                    for f in &frames {
+                        if frame_matches_cmd(race_cmd, target_race_id, f) {
+                            if latency_ms == 0 {
+                                latency_ms = start.elapsed().as_millis() as u32;
+                            }
+                            if is_final_race_frame(target_race_id, f) {
+                                return Ok((frames, raw_stream, latency_ms));
+                            }
                         }
                     }
                 }
@@ -314,15 +347,15 @@ where
         }
     }
 
-    let all_frames = parse_race_frames(&raw_stream);
     if latency_ms == 0 {
         latency_ms = start.elapsed().as_millis() as u32;
     }
-    Ok((all_frames, raw_stream, latency_ms))
+    Ok((frames, raw_stream, latency_ms))
 }
 
-/// Extract all complete RACE response/indication frames (`05 5B ...` or `05 5D ...`) from a byte stream.
-pub fn parse_race_frames(buf: &[u8]) -> Vec<RaceFrame> {
+/// Extract complete RACE frames (`05 5B ...` or `05 5D ...`) and stop cleanly before any
+/// incomplete trailing frame so payload bytes cannot produce false sync frames.
+pub fn parse_race_frames_with_offset(buf: &[u8]) -> (Vec<RaceFrame>, usize) {
     let mut frames = Vec::new();
     let mut i = 0;
     while i + 6 <= buf.len() {
@@ -330,7 +363,11 @@ pub fn parse_race_frames(buf: &[u8]) -> Vec<RaceFrame> {
         {
             let body_len = (buf[i + 2] as usize) | ((buf[i + 3] as usize) << 8);
             let total_len = 4 + body_len;
-            if body_len >= 2 && i + total_len <= buf.len() {
+            if body_len >= 2 && body_len <= 1024 {
+                if i + total_len > buf.len() {
+                    // Wait for the remaining bytes of this frame instead of scanning inside its payload
+                    return (frames, i);
+                }
                 let race_id = (buf[i + 4] as u16) | ((buf[i + 5] as u16) << 8);
                 let payload = buf[i + 6..i + total_len].to_vec();
                 frames.push(RaceFrame {
@@ -344,7 +381,13 @@ pub fn parse_race_frames(buf: &[u8]) -> Vec<RaceFrame> {
         }
         i += 1;
     }
-    frames
+    (frames, i)
+}
+
+/// Extract all complete RACE response/indication frames (`05 5B ...` or `05 5D ...`) from a byte stream.
+#[cfg(test)]
+pub fn parse_race_frames(buf: &[u8]) -> Vec<RaceFrame> {
+    parse_race_frames_with_offset(buf).0
 }
 
 // --- Command Builders (All Verified Against Official AKG N9 APK + Live Hardware) ---
@@ -486,8 +529,11 @@ pub fn cmd_set_realtime_peq(gains_db: &[f32; 10]) -> Vec<u8> {
     let mut active_bands: Vec<(f64, f64)> = AKG_N9_EQ_FREQS
         .iter()
         .zip(gains_db.iter())
-        .filter(|(_, &g)| g.abs() >= 0.05)
-        .map(|(&f, &g)| (f, (g as f64).clamp(-12.0, 12.0)))
+        .filter(|(_, &g)| g.is_finite() && g.abs() >= 0.05)
+        .map(|(&f, &g)| {
+            let safe = if g.is_finite() { g as f64 } else { 0.0 };
+            (f, safe.clamp(-12.0, 12.0))
+        })
         .collect();
 
     if active_bands.is_empty() {
@@ -495,7 +541,7 @@ pub fn cmd_set_realtime_peq(gains_db: &[f32; 10]) -> Vec<u8> {
     }
 
     let peak_boost_db = compute_peak_boost_db(&active_bands, 48000.0);
-    let master_attenuation_db = -peak_boost_db.clamp(0.0, 9.0);
+    let master_attenuation_db = -peak_boost_db.clamp(0.0, 12.0);
     let master_gain_lin = 10.0_f64.powf(master_attenuation_db / 20.0);
 
     const RATES: [(u16, f64); 4] = [
@@ -742,6 +788,7 @@ pub fn cmd_set_voice_eq_mode(mode: u8) -> Vec<u8> {
 pub fn cmd_get_mic_gain() -> Vec<u8> {
     build_race_cmd(RACE_GET_MIC_GAIN, &[])
 }
+#[cfg(test)]
 pub fn cmd_set_mic_gain(level: u8) -> Vec<u8> {
     build_race_cmd(RACE_SET_MIC_GAIN, &[level.min(10)])
 }
@@ -765,9 +812,28 @@ pub fn cmd_get_headset_gestures() -> Vec<u8> {
     build_race_cmd(RACE_NVKEY_READ_V2, &[0xD6, 0xF2, 0x64, 0x00])
 }
 
-/// Build standard AKG N9 Hybrid gesture keymap (NVKey 0xF2D6) with customizable Left Single-Tap ANC cycle & Left Double-Tap TalkThru.
-/// Preserves official Right Ear-cup playback & Voice Assistant gestures byte-for-byte.
-pub fn cmd_set_headset_gestures(left_anc_action: u8, left_double_talkthru: bool) -> Vec<u8> {
+/// Extract raw 8-byte gesture entries from a `RACE_NVKEY_READ_V2 (0xF2D6)` response frame,
+/// strictly honoring `nv_len` so trailing padding bytes are ignored.
+pub fn extract_gesture_nv_entries(payload: &[u8]) -> Option<&[u8]> {
+    if payload.len() < 5 || payload[0] != 0 || payload[1] != 0xD6 || payload[2] != 0xF2 {
+        return None;
+    }
+    let nv_len = u16::from_le_bytes([payload[3], payload[4]]) as usize;
+    let end = (5 + nv_len).min(payload.len());
+    let usable = (end - 5) / 8 * 8;
+    if usable < 8 {
+        return None;
+    }
+    Some(&payload[5..5 + usable])
+}
+
+/// Build NVKey `0xF2D6` write packet using read-modify-write when existing entries are known,
+/// preserving any custom Right Ear-cup gestures, extra entries, and `state0..3` masks verbatim.
+pub fn cmd_set_headset_gestures_rmw(
+    existing_entries: Option<&[u8]>,
+    left_anc_action: u8,
+    left_double_talkthru: bool,
+) -> Vec<u8> {
     // 8-byte entry format: [keyType, keyID, keyEventL, keyEventH, state0..3]
     // Left keyID = 126 (0x7E), Right keyID = 130 (0x82)
     let anc_event: u16 = match left_anc_action {
@@ -777,27 +843,65 @@ pub fn cmd_set_headset_gestures(left_anc_action: u8, left_double_talkthru: bool)
         _ => (-4058i16) as u16,  // SWITCH_AMBIENT_AWARE_AND_ANC (0xF026)
     };
     let mut payload = vec![0xD6, 0xF2]; // NVKey ID 0xF2D6
-    let push_entry = |buf: &mut Vec<u8>, key_type: u8, key_id: u8, ev: u16| {
+    let push_entry = |buf: &mut Vec<u8>, key_type: u8, key_id: u8, ev: u16, states: [u8; 4]| {
         buf.push(key_type);
         buf.push(key_id);
         buf.push((ev & 0xFF) as u8);
         buf.push(((ev >> 8) & 0xFF) as u8);
-        buf.extend_from_slice(&[0, 0, 0, 0]);
+        buf.extend_from_slice(&states);
     };
-    // Left Ear-cup
-    push_entry(&mut payload, 1, 0x7E, anc_event); // Single tap -> ANC cycle
-    if left_double_talkthru {
-        push_entry(&mut payload, 2, 0x7E, 144); // Double tap -> TalkThru
+
+    let mut left_single_states = [0u8; 4];
+    let mut left_double_states = [0u8; 4];
+    let mut preserved: Vec<[u8; 8]> = Vec::new();
+
+    if let Some(raw) = existing_entries {
+        for chunk in raw.chunks_exact(8) {
+            let key_type = chunk[0];
+            let key_id = chunk[1];
+            let ev = u16::from_le_bytes([chunk[2], chunk[3]]);
+            if key_id == 0x7E && key_type == 1 {
+                left_single_states.copy_from_slice(&chunk[4..8]);
+                continue;
+            }
+            if key_id == 0x7E && key_type == 2 && ev == 144 {
+                left_double_states.copy_from_slice(&chunk[4..8]);
+                continue;
+            }
+            let mut e = [0u8; 8];
+            e.copy_from_slice(chunk);
+            preserved.push(e);
+        }
     }
-    // Right Ear-cup (official AKG N9 default playback + voice assistant)
-    push_entry(&mut payload, 1, 0x82, 83); // Play
-    push_entry(&mut payload, 1, 0x82, 85); // Pause
-    push_entry(&mut payload, 2, 0x82, 90); // Next track
-    push_entry(&mut payload, 3, 0x82, 91); // Previous track
-    push_entry(&mut payload, 4, 0x82, 32); // Wake Voice Assistant
-    push_entry(&mut payload, 1, 0x82, 35); // Interrupt VA
-    push_entry(&mut payload, 4, 0x82, 35); // Interrupt VA
+
+    // Left Ear-cup entries
+    push_entry(&mut payload, 1, 0x7E, anc_event, left_single_states);
+    if left_double_talkthru {
+        push_entry(&mut payload, 2, 0x7E, 144, left_double_states);
+    }
+
+    if !preserved.is_empty() {
+        for e in preserved {
+            payload.extend_from_slice(&e);
+        }
+    } else {
+        // Fallback default Right Ear-cup entries when NVKey read failed
+        let z = [0u8; 4];
+        push_entry(&mut payload, 1, 0x82, 83, z); // Play
+        push_entry(&mut payload, 1, 0x82, 85, z); // Pause
+        push_entry(&mut payload, 2, 0x82, 90, z); // Next track
+        push_entry(&mut payload, 3, 0x82, 91, z); // Previous track
+        push_entry(&mut payload, 4, 0x82, 32, z); // Wake Voice Assistant
+        push_entry(&mut payload, 1, 0x82, 35, z); // Interrupt VA
+        push_entry(&mut payload, 4, 0x82, 35, z); // Interrupt VA
+    }
+
     build_race_cmd(RACE_NVKEY_WRITE_V2, &payload)
+}
+
+#[cfg(test)]
+pub fn cmd_set_headset_gestures(left_anc_action: u8, left_double_talkthru: bool) -> Vec<u8> {
+    cmd_set_headset_gestures_rmw(None, left_anc_action, left_double_talkthru)
 }
 
 pub fn cmd_reload_gesture_nv() -> Vec<u8> {
@@ -820,13 +924,18 @@ pub fn cmd_set_audio_source(source: &str) -> Vec<u8> {
     build_race_cmd(RACE_SET_AUDIO_SOURCE, &[code])
 }
 pub fn cmd_connect_bt_device(mac: &str) -> Option<Vec<u8>> {
-    // MmiStage_ConnectBtDevice (0x0056): 6-byte reversed MAC address
-    let bytes: Vec<u8> = mac
-        .split(':')
-        .filter_map(|p| u8::from_str_radix(p.trim(), 16).ok())
-        .collect();
-    if bytes.len() != 6 {
+    // MmiStage_ConnectBtDevice (0x0056): strict 6-octet hex MAC reversed
+    let parts: Vec<&str> = mac.split(':').collect();
+    if parts.len() != 6 {
         return None;
+    }
+    let mut bytes = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        let p = part.trim();
+        if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        bytes[i] = u8::from_str_radix(p, 16).ok()?;
     }
     let rev = [bytes[5], bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]];
     Some(build_race_cmd(RACE_CONNECT_BT_DEVICE, &rev))
@@ -936,9 +1045,8 @@ pub fn apply_frame(state: &mut DeviceState, frame: &RaceFrame) {
         }
         RACE_NVKEY_READ_V2 => {
             // Headset Gesture NVKey 0xF2D6: [status=00, 0xD6, 0xF2, lenL, lenH, entries(8B each)...]
-            if p.len() >= 13 && p[0] == 0 && p[1] == 0xD6 && p[2] == 0xF2 {
+            if let Some(entries) = extract_gesture_nv_entries(p) {
                 state.capabilities.gestures = true;
-                let entries = &p[5..];
                 let mut found_tt = false;
                 for chunk in entries.chunks_exact(8) {
                     let key_type = chunk[0];
@@ -1256,9 +1364,11 @@ mod tests {
     #[test]
     fn test_collect_race_response_waits_for_indication() {
         let mut step = 0usize;
+        let cmd = cmd_get_battery();
         let ack = [0x05, 0x5B, 0x03, 0x00, 0xD6, 0x0C, 0x00];
         let ind = [0x05, 0x5D, 0x05, 0x00, 0xD6, 0x0C, 0x00, 0x00, 0x55];
         let (frames, _, _) = collect_race_response(
+            &cmd,
             RACE_TWS_GET_BATTERY,
             300,
             std::time::Instant::now(),
@@ -1286,12 +1396,78 @@ mod tests {
 
     #[test]
     fn test_collect_race_response_propagates_read_err() {
+        let cmd = cmd_set_anc_mode("anc");
         let res = collect_race_response(
+            &cmd,
             RACE_DSP_ANC_CTRL,
             200,
             std::time::Instant::now(),
             |_rem, _buf| ReadChunk::Err("BT_READ_FAILED"),
         );
         assert_eq!(res.unwrap_err(), "BT_READ_FAILED");
+    }
+
+    #[test]
+    fn test_parse_race_frames_partial_and_sticky_no_false_sync() {
+        let f1 = [0x05, 0x5D, 0x05, 0x00, 0xD6, 0x0C, 0x00, 0x00, 0x50];
+        // Incomplete second frame whose payload contains a fake 05 5B header
+        let partial = [0x05, 0x5B, 0x10, 0x00, 0x06, 0x0E, 0x05, 0x5B, 0x02, 0x00, 0x99, 0x99];
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&f1);
+        stream.extend_from_slice(&partial);
+        let (frames, consumed) = parse_race_frames_with_offset(&stream);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].race_id, RACE_TWS_GET_BATTERY);
+        assert_eq!(consumed, f1.len());
+    }
+
+    #[test]
+    fn test_frame_matches_cmd_filters_multiplexed_mod_id() {
+        let cmd = cmd_get_voice_eq_mode(); // 0x2C83 mod=19
+        let wrong = RaceFrame {
+            frame_type: RACE_RESPONSE,
+            race_id: RACE_GET_MMI_COMMON_CFG,
+            payload: vec![0x00, 0x02, 0x00, 0x01], // mod=2
+        };
+        let right = RaceFrame {
+            frame_type: RACE_RESPONSE,
+            race_id: RACE_GET_MMI_COMMON_CFG,
+            payload: vec![0x00, 19, 0x00, 1, 5, 8],
+        };
+        assert!(!frame_matches_cmd(&cmd, RACE_GET_MMI_COMMON_CFG, &wrong));
+        assert!(frame_matches_cmd(&cmd, RACE_GET_MMI_COMMON_CFG, &right));
+    }
+
+    #[test]
+    fn test_gesture_nv_len_and_rmw_preserves_custom_right_and_states() {
+        // Build 2 entries (16B) + 8B trailing garbage that nv_len excludes
+        let mut resp = vec![0x00, 0xD6, 0xF2, 16, 0];
+        resp.extend_from_slice(&[1, 0x7E, 0x29, 0xF0, 0x01, 0x02, 0x03, 0x04]); // Left single + states
+        resp.extend_from_slice(&[1, 0x82, 0x55, 0x00, 0x0A, 0x0B, 0x0C, 0x0D]); // Custom right
+        resp.extend_from_slice(&[2, 0x7E, 144, 0x00, 0x00, 0x00, 0x00, 0x00]); // Garbage outside nv_len
+        let entries = extract_gesture_nv_entries(&resp).unwrap();
+        assert_eq!(entries.len(), 16);
+
+        let pkt = cmd_set_headset_gestures_rmw(Some(entries), 12, false);
+        let body = &pkt[8..]; // Skip 6B header + 2B NVKey ID
+        assert_eq!(body.len(), 16);
+        assert_eq!(&body[0..8], &[1, 0x7E, 0x27, 0xF0, 0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&body[8..16], &[1, 0x82, 0x55, 0x00, 0x0A, 0x0B, 0x0C, 0x0D]);
+    }
+
+    #[test]
+    fn test_connect_bt_device_strict_mac_validation() {
+        assert!(cmd_connect_bt_device("AA:BB:CC:11:22:33").is_some());
+        assert!(cmd_connect_bt_device("ZZ:11:22:33:44:55:66").is_none());
+        assert!(cmd_connect_bt_device("AA:BB:CC:11:22:3").is_none());
+        assert!(cmd_connect_bt_device("AA:BB:CC:11:22:3G").is_none());
+    }
+
+    #[test]
+    fn test_realtime_peq_handles_non_finite_and_max_boost() {
+        let nan_pkt = cmd_set_realtime_peq(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(nan_pkt.len(), 131);
+        let max_pkt = cmd_set_realtime_peq(&[6.0; 10]);
+        assert!(max_pkt.len() > 400);
     }
 }

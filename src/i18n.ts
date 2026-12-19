@@ -21,17 +21,19 @@ export function saveLang(lang: Lang): void {
   }
 }
 
-export function loadSavedColor(): 'black' | 'white' | null {
+export type ColorPref = 'auto' | 'black' | 'white';
+
+export function loadSavedColor(): ColorPref {
   try {
     const v = window.localStorage.getItem(COLOR_STORAGE_KEY);
-    if (v === 'black' || v === 'white') return v;
+    if (v === 'black' || v === 'white' || v === 'auto') return v;
   } catch {
     // ignore storage errors
   }
-  return null;
+  return 'auto';
 }
 
-export function saveColor(color: 'black' | 'white'): void {
+export function saveColor(color: ColorPref): void {
   try {
     window.localStorage.setItem(COLOR_STORAGE_KEY, color);
   } catch {
@@ -48,8 +50,9 @@ export const DICT = {
     dongleOffline: '未连接 (请插 2.4G 或连蓝牙)',
     colorBlack: '曜石黑',
     colorWhite: '云母白',
-    colorTipAuto: '已自动识别配色，点击可手动切换黑/白外观',
-    colorTipManual: '点击切换黑/白配色外观（本地自动记忆）',
+    colorAutoTag: '自动',
+    colorTipAuto: '自动匹配耳机配色，点击切换：自动 → 曜石黑 → 云母白',
+    colorTipManual: '点击切换：自动 → 曜石黑 → 云母白（本地自动记忆）',
     langSwitchTip: '切换界面语言 (中文 / English)',
     previewToastTip: '预览连接动画弹窗',
     refreshTip: '立即刷新设备状态',
@@ -228,8 +231,8 @@ export const DICT = {
     fbEqOff: '已关闭硬件 EQ（直通）',
     fbEqPreset: (name: string) => `已实时写入「${name}」EQ 至耳机 DSP`,
     fbEqCustom: '自定义 10 段 EQ 已实时写入耳机 DSP',
-    fbHiResOn: '已开启 Hi-Res Audio（2.4GHz 链路重连约 2.5 秒）',
-    fbHiResOff: '已关闭 Hi-Res Audio（2.4GHz 链路重连约 2.5 秒）',
+    fbHiResOn: '已开启 Hi-Res Audio（无线音频链路重连约 5 秒）',
+    fbHiResOff: '已关闭 Hi-Res Audio（无线音频链路重连约 5 秒）',
     fbSpatialOn: (modeName: string) => `已开启 Spatial 3D（${modeName}模式）`,
     fbSpatialOff: '已关闭 Spatial 3D 空间音频',
     fbLowVolOn: '已开启低音量动态均衡',
@@ -271,8 +274,9 @@ export const DICT = {
     dongleOffline: 'Not Connected (2.4GHz or BT)',
     colorBlack: 'Obsidian Black',
     colorWhite: 'Mica White',
-    colorTipAuto: 'Color auto-detected — click to override Black / White view',
-    colorTipManual: 'Click to switch Black / White appearance (saved locally)',
+    colorAutoTag: 'Auto',
+    colorTipAuto: 'Color auto-detected — click to cycle Auto / Black / White',
+    colorTipManual: 'Click to cycle Auto / Black / White (saved locally)',
     langSwitchTip: 'Switch Language (中文 / English)',
     previewToastTip: 'Preview connection popup animation',
     refreshTip: 'Refresh hardware state now',
@@ -451,8 +455,8 @@ export const DICT = {
     fbEqOff: 'Hardware EQ bypassed (Off)',
     fbEqPreset: (name: string) => `Uploaded "${name}" EQ curve to DSP`,
     fbEqCustom: 'Custom 10-band EQ uploaded to DSP',
-    fbHiResOn: 'Hi-Res Audio ON (2.4GHz link restarts ~2.5s)',
-    fbHiResOff: 'Hi-Res Audio OFF (2.4GHz link restarts ~2.5s)',
+    fbHiResOn: 'Hi-Res Audio ON (wireless link restarts ~5s)',
+    fbHiResOff: 'Hi-Res Audio OFF (wireless link restarts ~5s)',
     fbSpatialOn: (modeName: string) => `Spatial 3D ON (${modeName} mode)`,
     fbSpatialOff: 'Spatial 3D disabled',
     fbLowVolOn: 'Low-Volume EQ enabled',

@@ -24,6 +24,7 @@ export const App: React.FC = () => {
     const next: Lang = lang === 'zh' ? 'en' : 'zh';
     setLang(next);
     saveLang(next);
+    document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN';
     try {
       await invoke('set_language', { lang: next });
     } catch (err) {
@@ -47,10 +48,12 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     // Sync saved language & manual color override to Rust backend from main window once
+    const initialLang = loadSavedLang();
+    document.documentElement.lang = initialLang === 'en' ? 'en' : 'zh-CN';
     if (label === 'main') {
-      invoke('set_language', { lang: loadSavedLang() }).catch(() => {});
+      invoke('set_language', { lang: initialLang }).catch(() => {});
       const savedColor = loadSavedColor();
-      if (savedColor) {
+      if (savedColor === 'black' || savedColor === 'white') {
         invoke('set_color_override', { color: savedColor }).catch(() => {});
       }
     }
@@ -71,11 +74,12 @@ export const App: React.FC = () => {
       const next: Lang = ev.payload === 'en' ? 'en' : 'zh';
       setLang(next);
       saveLang(next);
+      document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN';
     });
     return () => {
-      unlistenState.then((fn) => fn());
-      unlistenToast.then((fn) => fn());
-      unlistenLang.then((fn) => fn());
+      unlistenState.then((fn) => fn()).catch(() => {});
+      unlistenToast.then((fn) => fn()).catch(() => {});
+      unlistenLang.then((fn) => fn()).catch(() => {});
     };
   }, [label, refresh]);
 

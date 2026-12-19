@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -34,8 +34,18 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Type-check & build frontend
-        run: npm run build
+      - name: Verify tag matches package/Cargo/Tauri versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = ("${{ github.ref_name }}" -replace '^v', '') -replace '-.*$', ''
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauriVer = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargoVer = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+          if ($tagVer -ne $pkgVer -or $tagVer -ne $tauriVer -or $tagVer -ne $cargoVer) {
+            throw "Version mismatch: tag=$tagVer package=$pkgVer tauri=$tauriVer cargo=$cargoVer"
+          }
+          Write-Host "Version check passed: $tagVer"
 
       - name: Run Rust unit tests
         working-directory: src-tauri
@@ -52,12 +62,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
 
           $exe = "src-tauri/target/release/akg-n9-hybrid-windows.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Missing release executable: $exe"
+          }
           Copy-Item $exe "release-assets/AKG-N9-Hybrid-for-Windows-$tag-windows-x64-portable.exe"
 
           $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($nsis) {
-            Copy-Item $nsis.FullName "release-assets/AKG-N9-Hybrid-for-Windows-$tag-windows-x64-setup.exe"
+          if (-not $nsis) {
+            throw "Missing NSIS installer under src-tauri/target/release/bundle/nsis/"
           }
+          Copy-Item $nsis.FullName "release-assets/AKG-N9-Hybrid-for-Windows-$tag-windows-x64-setup.exe"
 
           $hashes = Get-ChildItem "release-assets/*" | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
@@ -66,8 +80,27 @@ jobs:
           $hashes | Out-File -Encoding utf8NoBOM "release-assets/SHA256SUMS.txt"
           Get-ChildItem release-assets | Format-Table Name, Length -AutoSize
 
-      - name: Publish GitHub Release
+      - name: Upload Release assets artifact
         if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-rc') }}

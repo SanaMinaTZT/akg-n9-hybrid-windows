@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import akgBlack from '../assets/akg_n9_black.png';
 import akgWhite from '../assets/akg_n9_white.png';
-import { DICT, Lang, saveColor } from '../i18n';
+import { ColorPref, DICT, Lang, loadSavedColor, saveColor } from '../i18n';
 import { AKG_N9_PRESETS, DEFAULT_CAPABILITIES, DeviceState, FirmwareCapabilities } from '../types';
 import { BatteryRing } from './BatteryRing';
 import { EqCurve } from './EqCurve';
@@ -58,17 +58,37 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
   onRefresh,
   onDragStateChange,
 }) => {
-  const win = getCurrentWindow();
+  const win = useMemo(() => getCurrentWindow(), []);
   const t = DICT[lang];
   const caps: FirmwareCapabilities = state.capabilities ?? DEFAULT_CAPABILITIES;
   const headphoneImg = state.color === 'white' ? akgWhite : akgBlack;
   const [activeTab, setActiveTab] = useState<StudioTab>('audio');
+  const [colorPref, setColorPref] = useState<ColorPref>(() => loadSavedColor());
   const [feedback, setFeedback] = useState<CmdFeedback | null>(null);
   const [confirmPowerOff, setConfirmPowerOff] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const timerRef = useRef<number | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
+  const slowTimerRef = useRef<number | null>(null);
   const slowBusyRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+      if (confirmTimerRef.current) window.clearTimeout(confirmTimerRef.current);
+      if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current);
+    };
+  }, []);
+
+  const isRangeCommitKey = (key: string) =>
+    key === 'ArrowLeft' ||
+    key === 'ArrowRight' ||
+    key === 'ArrowUp' ||
+    key === 'ArrowDown' ||
+    key === 'Home' ||
+    key === 'End' ||
+    key === 'PageUp' ||
+    key === 'PageDown';
 
   const showFeedback = (ok: boolean, text: string, duration = 2600) => {
     setFeedback({ ok, text });
@@ -99,9 +119,11 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
     const isLinkRestartCmd = cmd === 'set_hires_audio' || cmd === 'set_smart_audio_video';
     if (isLinkRestartCmd && slowBusyRef.current) return;
     if (isLinkRestartCmd) slowBusyRef.current = true;
+    let succeeded = false;
     try {
       const next = await invoke<DeviceState>(cmd, args);
       if (next) setState(next);
+      succeeded = true;
       if (okLabel) showFeedback(true, okLabel);
     } catch (err) {
       const msg = typeof err === 'string' ? err : String(err);
@@ -109,9 +131,14 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
       showFeedback(false, msg, 4200);
     } finally {
       if (isLinkRestartCmd) {
-        window.setTimeout(() => {
+        if (!succeeded) {
           slowBusyRef.current = false;
-        }, 2200);
+        } else {
+          if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current);
+          slowTimerRef.current = window.setTimeout(() => {
+            slowBusyRef.current = false;
+          }, 2200);
+        }
       }
     }
   };
@@ -150,9 +177,11 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
   };
 
   const toggleColor = () => {
-    const nextColor: 'black' | 'white' = state.color === 'black' ? 'white' : 'black';
-    saveColor(nextColor);
-    runCmd('set_color_override', { color: nextColor });
+    const nextPref: ColorPref =
+      colorPref === 'auto' ? 'black' : colorPref === 'black' ? 'white' : 'auto';
+    setColorPref(nextPref);
+    saveColor(nextPref);
+    runCmd('set_color_override', { color: nextPref });
   };
 
   const capEntries: Array<{ key: keyof FirmwareCapabilities; label: string; supported: boolean }> = [
@@ -174,10 +203,10 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
       {/* Custom Frameless Studio Titlebar */}
       <header className="titlebar" data-tauri-drag-region>
         <div className="titlebar-left" data-tauri-drag-region>
-          <div className="brand-mark">AKG</div>
-          <span className="brand-title">AKG N9 Hybrid</span>
-          <span className="brand-sep">•</span>
-          <span className="brand-sub">{t.studioConsole}</span>
+          <div className="brand-mark" data-tauri-drag-region>AKG</div>
+          <span className="brand-title" data-tauri-drag-region>AKG N9 Hybrid</span>
+          <span className="brand-sep" data-tauri-drag-region>•</span>
+          <span className="brand-sub" data-tauri-drag-region>{t.studioConsole}</span>
         </div>
 
         <div className="titlebar-right">
@@ -213,11 +242,17 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
 
           <button
             className="icon-chip"
-            title={state.colorAuto ? t.colorTipAuto : t.colorTipManual}
+            title={colorPref === 'auto' || state.colorAuto ? t.colorTipAuto : t.colorTipManual}
             onClick={toggleColor}
           >
             <span className={`color-swatch ${state.color}`} />
-            <span>{state.color === 'black' ? t.colorBlack : t.colorWhite}</span>
+            <span>
+              {colorPref === 'auto'
+                ? `${t.colorAutoTag} · ${state.color === 'black' ? t.colorBlack : t.colorWhite}`
+                : state.color === 'black'
+                  ? t.colorBlack
+                  : t.colorWhite}
+            </span>
           </button>
 
           <button
@@ -327,15 +362,18 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                 </button>
               )}
 
-              {state.pairedDevices.length > 0 ? (
-                state.pairedDevices.slice(0, 3).map((peer) => {
-                  const isActiveBt = state.activeSource === 'bluetooth' && (peer.active || peer.connected);
+              {state.pairedDevices.length > 0 ? (() => {
+                const hasExplicitActive = state.pairedDevices.some((p) => p.active);
+                return state.pairedDevices.slice(0, 3).map((peer) => {
+                  const isActiveBt =
+                    state.activeSource === 'bluetooth' &&
+                    (hasExplicitActive ? peer.active : peer.connected);
                   return (
                     <button
                       key={peer.mac}
                       className={`device-row ${isActiveBt ? 'active' : ''}`}
                       onClick={() =>
-                        peer.connected
+                        peer.connected && (!hasExplicitActive || peer.active)
                           ? runCmd('set_audio_source', { source: 'bluetooth' }, t.fbSrcBt(peer.name))
                           : runCmd('connect_bt_device', { mac: peer.mac }, t.fbConnectBt(peer.name))
                       }
@@ -351,8 +389,8 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                       ) : null}
                     </button>
                   );
-                })
-              ) : (
+                });
+              })() : (
                 <div className="device-row muted-row">
                   <Bluetooth size={12} className="muted-icon" />
                   <span className="device-name">{t.btStandby}</span>
@@ -461,9 +499,11 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                       }}
                       onPointerCancel={() => onDragStateChange(false)}
                       onBlur={() => onDragStateChange(false)}
-                      onKeyUp={(e) =>
-                        commitAncLevel(Number((e.target as HTMLInputElement).value))
-                      }
+                      onKeyUp={(e) => {
+                        if (isRangeCommitKey(e.key)) {
+                          commitAncLevel(Number((e.target as HTMLInputElement).value));
+                        }
+                      }}
                       className="studio-range"
                     />
                   </div>
@@ -771,9 +811,11 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                     }}
                     onPointerCancel={() => onDragStateChange(false)}
                     onBlur={() => onDragStateChange(false)}
-                    onKeyUp={(e) =>
-                      commitLrBalance(Number((e.target as HTMLInputElement).value))
-                    }
+                    onKeyUp={(e) => {
+                      if (isRangeCommitKey(e.key)) {
+                        commitLrBalance(Number((e.target as HTMLInputElement).value));
+                      }
+                    }}
                     className="studio-range compact-range"
                   />
                   <div className="lr-scale-row">

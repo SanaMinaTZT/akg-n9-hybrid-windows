@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { EQ_FREQS } from '../types';
 
 interface EqCurveProps {
@@ -67,6 +67,7 @@ export const EqCurve: React.FC<EqCurveProps> = ({
     const el = svgRef.current;
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
+    if (rect.height <= 0) return 0;
     const svgY = ((clientY - rect.top) / rect.height) * height;
     const norm = Math.max(0, Math.min(1, (svgY - padT) / plotH));
     const raw = 6 - norm * 12;
@@ -95,12 +96,19 @@ export const EqCurve: React.FC<EqCurveProps> = ({
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = useCallback(() => {
     if (dragIdx === null) return;
     setDragIdx(null);
     onDragStateChange?.(false);
     onCommit?.(latestGainsRef.current);
-  };
+  }, [dragIdx, onCommit, onDragStateChange]);
+
+  useEffect(() => {
+    if (dragIdx === null) return;
+    const onBlur = () => handlePointerUp();
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [dragIdx, handlePointerUp]);
 
   return (
     <svg
@@ -111,6 +119,7 @@ export const EqCurve: React.FC<EqCurveProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
+      onLostPointerCapture={handlePointerUp}
     >
       <defs>
         <linearGradient id={mini ? 'eqAreaMini' : 'eqAreaMain'} x1="0" y1="0" x2="0" y2="1">

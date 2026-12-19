@@ -108,9 +108,14 @@ mod win_hid {
                 if req_size < 8 {
                     continue;
                 }
-                let mut buf = vec![0u8; req_size as usize];
+                let words = (req_size as usize).div_ceil(4);
+                let mut buf_u32 = vec![0u32; words];
                 let cb_size: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
-                buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
+                buf_u32[0] = cb_size;
+                let buf = std::slice::from_raw_parts_mut(
+                    buf_u32.as_mut_ptr() as *mut u8,
+                    words * 4,
+                );
 
                 if SetupDiGetDeviceInterfaceDetailW(
                     dev_info,
@@ -130,7 +135,7 @@ mod win_hid {
                     let path = String::from_utf16_lossy(&wide);
                     let lower = path.to_ascii_lowercase();
                     // Support BOTH AKG N9 Hybrid USB PIDs:
-                    // - USB PID_20D9: 2.4GHz USB-C Dongle (used on BOTH Global/AU & CN units!)
+                    // - USB PID_20D9: 2.4GHz USB-C Dongle
                     // - USB PID_20D8: Direct USB-C Headset / Alternate Dongle PID
                     if lower.contains("vid_0ecb")
                         && (lower.contains("pid_20d9") || lower.contains("pid_20d8"))
@@ -206,6 +211,10 @@ mod win_hid {
             }
         }
 
+        pub fn is_open(&self) -> bool {
+            self.race_handle.is_some()
+        }
+
         pub fn ensure_connected(&mut self) -> bool {
                     if let Some(h) = self.race_handle.as_ref() {
                         let mut probe = [0u8; 62];
@@ -225,19 +234,42 @@ mod win_hid {
                     }
 
             let devices = enumerate_akg_devices();
-            if let Some(first) = devices.first() {
+
+            // Dynamically find RACE Tunnel endpoint first so we lock both endpoints to the same USB SKU
+            let race_dev = devices
+                .iter()
+                .find(|d| {
+                    d.usage_page == AKG_VENDOR_USAGE_PAGE
+                        && d.input_len == 62
+                        && d.output_len == 62
+                })
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|d| d.path.to_ascii_lowercase().contains("col02"))
+                });
+
+            let target_sku = race_dev.map(|d| d.sku.as_str());
+            if let Some(sku) = target_sku {
+                self.sku = Some(sku.to_string());
+            } else if let Some(first) = devices.first() {
                 self.sku = Some(first.sku.clone());
             }
 
-            // Dynamically find Dongle Info endpoint via HID Capabilities (UsagePage 0xFF13 + Feature >= 17), fallback to col04
+            // Dynamically find Dongle Info endpoint matching the same USB SKU (UsagePage 0xFF13 + Feature >= 17), fallback to col04
             if self.firmware_ver.is_none() {
                 let info_dev = devices
                     .iter()
-                    .find(|d| d.usage_page == AKG_VENDOR_USAGE_PAGE && d.feature_len >= 17)
+                    .find(|d| {
+                        target_sku.map_or(true, |s| d.sku == s)
+                            && d.usage_page == AKG_VENDOR_USAGE_PAGE
+                            && d.feature_len >= 17
+                    })
                     .or_else(|| {
-                        devices
-                            .iter()
-                            .find(|d| d.path.to_ascii_lowercase().contains("col04"))
+                        devices.iter().find(|d| {
+                            target_sku.map_or(true, |s| d.sku == s)
+                                && d.path.to_ascii_lowercase().contains("col04")
+                        })
                     });
                 if let Some(d4) = info_dev {
                     if let Some(h4) = open_path(&d4.path, GENERIC_READ | GENERIC_WRITE) {
@@ -253,20 +285,6 @@ mod win_hid {
                     }
                 }
             }
-
-            // Dynamically find RACE Tunnel endpoint via HID Capabilities (UsagePage 0xFF13 + 62-byte IN/OUT), fallback to col02
-            let race_dev = devices
-                .iter()
-                .find(|d| {
-                    d.usage_page == AKG_VENDOR_USAGE_PAGE
-                        && d.input_len == 62
-                        && d.output_len == 62
-                })
-                .or_else(|| {
-                    devices
-                        .iter()
-                        .find(|d| d.path.to_ascii_lowercase().contains("col02"))
-                });
 
             if let Some(d2) = race_dev {
                 if let Some(h2) = open_path(&d2.path, GENERIC_READ | GENERIC_WRITE) {
@@ -312,6 +330,7 @@ mod win_hid {
             let start = Instant::now();
 
             // Multi-chunk HID TX (>59 bytes, e.g. 0x0E03 real-time PEQ or 0x0A0D gesture map)
+            let total_chunks = race_cmd.len().div_ceil(59);
             for (idx, chunk) in race_cmd.chunks(59).enumerate() {
                 let mut out_buf = [0u8; 62];
                 out_buf[0] = 0x06;
@@ -329,17 +348,18 @@ mod win_hid {
                         ptr::null_mut(),
                     )
                 };
-                if w_ok == 0 {
+                if w_ok == 0 || written != out_buf.len() as u32 {
                     self.race_handle = None;
                     return Err("HID_WRITE_FAILED".to_string());
                 }
-                if idx > 0 || race_cmd.len() > 59 {
+                if idx + 1 < total_chunks {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
 
             let mut consecutive_read_errs = 0u8;
             let res = crate::protocol::collect_race_response(
+                race_cmd,
                 target_race_id,
                 timeout_ms,
                 start,
@@ -358,8 +378,8 @@ mod win_hid {
                         return crate::protocol::ReadChunk::Idle;
                     }
                     consecutive_read_errs = 0;
-                    let valid = (in_buf[1] as usize).min(59).min(buf.len());
-                    if valid == 0 {
+                    let valid = in_buf[1] as usize;
+                    if valid == 0 || valid > 59 || valid > buf.len() {
                         return crate::protocol::ReadChunk::Idle;
                     }
                     buf[..valid].copy_from_slice(&in_buf[3..3 + valid]);
@@ -477,7 +497,7 @@ mod live_tests {
         assert_eq!(co1.iter().find(|f| f.race_id == RACE_GET_CHAT_OPTIMIZER).unwrap().payload[1], 1);
         assert_ack_ok(t.send_race_and_collect(&cmd_set_chat_optimizer(false), RACE_SET_CHAT_OPTIMIZER, 300), RACE_SET_CHAT_OPTIMIZER, "ChatOptimizer OFF");
 
-        // 3d. Call Listen Sound Setting (5=Natural, 6=Bright, 7=Powerful) & Speak Voice Setting (1=Natural, 2=Bright, 3=Powerful)
+        // 3d. Call Listen Sound Setting (5=Natural, 6=Treble+, 7=Bass+) & Speak Voice Setting (1=Natural, 2=Powerful, 3=Bright)
         assert_ack_ok(t.send_race_and_collect(&cmd_set_voice_eq_mode(6), RACE_SET_MMI_COMMON_CFG, 300), RACE_SET_MMI_COMMON_CFG, "CallListen=Bright(6)");
         assert_ack_ok(t.send_race_and_collect(&cmd_set_voice_eq_mode(2), RACE_SET_MMI_COMMON_CFG, 300), RACE_SET_MMI_COMMON_CFG, "CallVoice=Bright(2)");
         let (ve1, _, _) = t.send_race_and_collect(&cmd_get_voice_eq_mode(), RACE_GET_MMI_COMMON_CFG, 300).unwrap();
