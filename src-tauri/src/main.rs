@@ -228,6 +228,9 @@ impl AkgTransport {
         timeout_ms: u64,
         allow_failover: bool,
     ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
+        if race_cmd.is_empty() || race_cmd.len() > 2048 {
+            return Err("INVALID_RACE_LEN".to_string());
+        }
         let (primary, secondary) = match self.active {
             ActiveLink::Dongle => (ActiveLink::Dongle, Some(ActiveLink::Bluetooth)),
             ActiveLink::Bluetooth => (ActiveLink::Bluetooth, Some(ActiveLink::Dongle)),
