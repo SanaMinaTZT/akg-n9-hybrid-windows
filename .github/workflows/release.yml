@@ -47,6 +47,9 @@ jobs:
           }
           Write-Host "Version check passed: $tagVer"
 
+      - name: Type-check & build frontend
+        run: npm run build
+
       - name: Run Rust unit tests
         working-directory: src-tauri
         run: cargo test
