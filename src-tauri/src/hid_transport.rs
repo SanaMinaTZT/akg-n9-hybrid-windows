@@ -1,4 +1,4 @@
-use crate::protocol::{parse_race_frames, RaceFrame};
+use crate::protocol::RaceFrame;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -338,65 +338,38 @@ mod win_hid {
                 }
             }
 
-            let mut raw_stream = Vec::new();
-            let mut found_target = false;
-            let mut latency_ms = 0u32;
             let mut consecutive_read_errs = 0u8;
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-
-            while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(12));
-                let mut in_buf = [0u8; 62];
-                in_buf[0] = 0x07;
-                let r_ok = unsafe {
-                    HidD_GetInputReport(h, in_buf.as_mut_ptr() as *mut _, in_buf.len() as u32)
-                };
-                if r_ok == 0 {
-                    consecutive_read_errs = consecutive_read_errs.saturating_add(1);
-                    if consecutive_read_errs >= 5 {
-                        self.race_handle = None;
-                        return Err("HID_READ_FAILED".to_string());
-                    }
-                    continue;
-                }
-                consecutive_read_errs = 0;
-                let valid = (in_buf[1] as usize).min(59);
-                if valid == 0 {
-                    if found_target && target_race_id != crate::protocol::RACE_GET_AUDIO_SOURCE {
-                        break;
-                    }
-                    continue;
-                }
-                let chunk = &in_buf[3..3 + valid];
-                raw_stream.extend_from_slice(chunk);
-
-                let frames = parse_race_frames(&raw_stream);
-                for f in &frames {
-                    if f.race_id == target_race_id {
-                        if !found_target {
-                            latency_ms = start.elapsed().as_millis() as u32;
-                            found_target = true;
+            let res = crate::protocol::collect_race_response(
+                target_race_id,
+                timeout_ms,
+                start,
+                |_rem, buf| {
+                    std::thread::sleep(Duration::from_millis(12));
+                    let mut in_buf = [0u8; 62];
+                    in_buf[0] = 0x07;
+                    let r_ok = unsafe {
+                        HidD_GetInputReport(h, in_buf.as_mut_ptr() as *mut _, in_buf.len() as u32)
+                    };
+                    if r_ok == 0 {
+                        consecutive_read_errs = consecutive_read_errs.saturating_add(1);
+                        if consecutive_read_errs >= 5 {
+                            return crate::protocol::ReadChunk::Err("HID_READ_FAILED");
                         }
-                        let is_final = if target_race_id == crate::protocol::RACE_TWS_GET_BATTERY
-                            || target_race_id == crate::protocol::RACE_GET_COLOR_INDEX
-                            || target_race_id == crate::protocol::RACE_FOTA_GET_VERSION
-                        {
-                            f.frame_type == crate::protocol::RACE_INDICATION
-                        } else {
-                            true
-                        };
-                        if is_final {
-                            return Ok((frames, raw_stream, latency_ms));
-                        }
+                        return crate::protocol::ReadChunk::Idle;
                     }
-                }
+                    consecutive_read_errs = 0;
+                    let valid = (in_buf[1] as usize).min(59).min(buf.len());
+                    if valid == 0 {
+                        return crate::protocol::ReadChunk::Idle;
+                    }
+                    buf[..valid].copy_from_slice(&in_buf[3..3 + valid]);
+                    crate::protocol::ReadChunk::Data(valid)
+                },
+            );
+            if res.is_err() {
+                self.race_handle = None;
             }
-
-            let all_frames = parse_race_frames(&raw_stream);
-            if latency_ms == 0 {
-                latency_ms = start.elapsed().as_millis() as u32;
-            }
-            Ok((all_frames, raw_stream, latency_ms))
+            res
         }
     }
 }

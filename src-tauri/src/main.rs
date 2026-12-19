@@ -22,12 +22,75 @@ enum ActiveLink {
     Bluetooth,
 }
 
+trait RaceTransport {
+    fn send_race_and_collect(
+        &mut self,
+        race_cmd: &[u8],
+        target_race_id: u16,
+        timeout_ms: u64,
+    ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String>;
+}
+
+impl RaceTransport for DongleTransport {
+    fn send_race_and_collect(
+        &mut self,
+        race_cmd: &[u8],
+        target_race_id: u16,
+        timeout_ms: u64,
+    ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
+        DongleTransport::send_race_and_collect(self, race_cmd, target_race_id, timeout_ms)
+    }
+}
+
+impl RaceTransport for BluetoothTransport {
+    fn send_race_and_collect(
+        &mut self,
+        race_cmd: &[u8],
+        target_race_id: u16,
+        timeout_ms: u64,
+    ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
+        BluetoothTransport::send_race_and_collect(self, race_cmd, target_race_id, timeout_ms)
+    }
+}
+
+fn ping_link<T: RaceTransport>(
+    link: &mut T,
+    state: &mut DeviceState,
+    timeout_ms: u64,
+    retry_delay_ms: u64,
+) -> bool {
+    for attempt in 0..2 {
+        if let Ok((frames, _, lat)) =
+            link.send_race_and_collect(&cmd_get_battery(), RACE_TWS_GET_BATTERY, timeout_ms)
+        {
+            let mut got = false;
+            for f in &frames {
+                if f.race_id == RACE_TWS_GET_BATTERY && f.frame_type == RACE_INDICATION {
+                    got = true;
+                }
+                apply_frame(state, f);
+            }
+            if got {
+                state.latency_ms = lat.max(1);
+                return true;
+            }
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(retry_delay_ms));
+        }
+    }
+    false
+}
+
 /// Unified dual-mode transport: automatically prefers 2.4GHz USB-C Dongle HID when linked,
-/// and seamlessly falls back to native Windows Bluetooth RFCOMM (`Airoha_APP`) when using Bluetooth.
+/// seamlessly fails over to native Windows Bluetooth RFCOMM (`Airoha_APP`) on both heartbeat
+/// and command paths, and avoids wasted Dongle timeouts while actively running over Bluetooth.
 struct AkgTransport {
     dongle: DongleTransport,
     bt: BluetoothTransport,
     active: ActiveLink,
+    bt_probe_tick: u32,
+    pending_resync: bool,
 }
 
 impl AkgTransport {
@@ -36,7 +99,15 @@ impl AkgTransport {
             dongle: DongleTransport::new(),
             bt: BluetoothTransport::new(),
             active: ActiveLink::None,
+            bt_probe_tick: 0,
+            pending_resync: false,
         }
+    }
+
+    fn take_pending_resync(&mut self) -> bool {
+        let was = self.pending_resync;
+        self.pending_resync = false;
+        was
     }
 
     fn drain_buffer(&mut self) {
@@ -47,89 +118,134 @@ impl AkgTransport {
         }
     }
 
+    fn try_send_on(
+        &mut self,
+        link: ActiveLink,
+        race_cmd: &[u8],
+        target_race_id: u16,
+        timeout_ms: u64,
+    ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
+        match link {
+            ActiveLink::Dongle => {
+                if !self.dongle.ensure_connected() {
+                    return Err("DONGLE_NOT_CONNECTED".to_string());
+                }
+                self.dongle
+                    .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+            }
+            ActiveLink::Bluetooth => {
+                if self.bt.is_open() && !self.bt.is_device_still_connected() {
+                    self.bt.disconnect();
+                }
+                if !self.bt.ensure_connected(false) {
+                    return Err("BT_NOT_CONNECTED".to_string());
+                }
+                self.bt
+                    .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+            }
+            ActiveLink::None => Err("NO_LINK_CONNECTED".to_string()),
+        }
+    }
+
+    /// Switch away from the currently active link when a write receives no hardware response
+    /// (e.g. USB-C dongle still plugged in while the headset moved to Bluetooth-only).
+    fn switch_to_alternate_link(&mut self) -> bool {
+        let alt = match self.active {
+            ActiveLink::Dongle => ActiveLink::Bluetooth,
+            ActiveLink::Bluetooth => ActiveLink::Dongle,
+            ActiveLink::None => return false,
+        };
+        let alt_ok = match alt {
+            ActiveLink::Bluetooth => {
+                if self.bt.is_open() && !self.bt.is_device_still_connected() {
+                    self.bt.disconnect();
+                }
+                self.bt.ensure_connected(false)
+            }
+            ActiveLink::Dongle => self.dongle.ensure_connected(),
+            ActiveLink::None => false,
+        };
+        if alt_ok {
+            self.active = alt;
+            self.bt_probe_tick = 0;
+            self.pending_resync = true;
+            return true;
+        }
+        false
+    }
+
     fn send_race_and_collect(
         &mut self,
         race_cmd: &[u8],
         target_race_id: u16,
         timeout_ms: u64,
     ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
-        match self.active {
-            ActiveLink::Dongle => {
-                self.dongle
-                    .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+        let (primary, secondary) = match self.active {
+            ActiveLink::Dongle => (ActiveLink::Dongle, Some(ActiveLink::Bluetooth)),
+            ActiveLink::Bluetooth => (ActiveLink::Bluetooth, Some(ActiveLink::Dongle)),
+            ActiveLink::None => (ActiveLink::Dongle, Some(ActiveLink::Bluetooth)),
+        };
+
+        match self.try_send_on(primary, race_cmd, target_race_id, timeout_ms) {
+            Ok(res) => {
+                if self.active != primary {
+                    self.active = primary;
+                    self.bt_probe_tick = 0;
+                    self.pending_resync = true;
+                }
+                Ok(res)
             }
-            ActiveLink::Bluetooth => {
-                self.bt
-                    .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
-            }
-            ActiveLink::None => {
-                if self.dongle.ensure_connected() {
-                    self.active = ActiveLink::Dongle;
-                    self.dongle
-                        .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
-                } else if self.bt.ensure_connected(false) {
-                    self.active = ActiveLink::Bluetooth;
-                    self.bt
-                        .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+            Err(e) if e == "INVALID_RACE_LEN" => Err(e),
+            Err(primary_err) => {
+                if primary == ActiveLink::Bluetooth && self.bt.is_open() {
+                    self.bt.disconnect();
+                }
+                self.active = ActiveLink::None;
+                if let Some(alt) = secondary {
+                    if let Ok(res) = self.try_send_on(alt, race_cmd, target_race_id, timeout_ms) {
+                        self.active = alt;
+                        self.bt_probe_tick = 0;
+                        self.pending_resync = true;
+                        return Ok(res);
+                    }
+                }
+                Err(if primary_err == "DONGLE_NOT_CONNECTED" || primary_err == "BT_NOT_CONNECTED" {
+                    "NO_LINK_CONNECTED".to_string()
                 } else {
-                    Err("NO_LINK_CONNECTED".to_string())
-                }
+                    primary_err
+                })
             }
         }
     }
 
-    fn ping_dongle(&mut self, state: &mut DeviceState) -> bool {
-        for attempt in 0..2 {
-            if let Ok((frames, _, lat)) =
-                self.dongle
-                    .send_race_and_collect(&cmd_get_battery(), RACE_TWS_GET_BATTERY, 280)
-            {
-                let mut got = false;
-                for f in &frames {
-                    if f.race_id == RACE_TWS_GET_BATTERY && f.frame_type == RACE_INDICATION {
-                        got = true;
-                    }
-                    apply_frame(state, f);
-                }
-                if got {
-                    state.latency_ms = lat.max(1);
-                    return true;
-                }
-            }
-            if attempt == 0 {
-                std::thread::sleep(Duration::from_millis(55));
-            }
+    fn activate_dongle(&mut self, state: &mut DeviceState) {
+        if self.bt.is_open() {
+            self.bt.disconnect();
         }
-        false
+        self.active = ActiveLink::Dongle;
+        self.bt_probe_tick = 0;
+        state.connection_mode = "dongle".to_string();
+        if let Some(sku) = &self.dongle.sku {
+            state.sku = sku.clone();
+        }
     }
 
-    fn ping_bluetooth(&mut self, state: &mut DeviceState) -> bool {
-        for attempt in 0..2 {
-            if let Ok((frames, _, lat)) =
-                self.bt
-                    .send_race_and_collect(&cmd_get_battery(), RACE_TWS_GET_BATTERY, 400)
-            {
-                let mut got = false;
-                for f in &frames {
-                    if f.race_id == RACE_TWS_GET_BATTERY && f.frame_type == RACE_INDICATION {
-                        got = true;
-                    }
-                    apply_frame(state, f);
-                }
-                if got {
-                    state.latency_ms = lat.max(1);
-                    return true;
-                }
-            }
-            if attempt == 0 {
-                std::thread::sleep(Duration::from_millis(70));
-            }
+    fn activate_bluetooth(&mut self, state: &mut DeviceState) {
+        if self.active != ActiveLink::Bluetooth {
+            self.bt_probe_tick = 0;
         }
-        false
+        self.active = ActiveLink::Bluetooth;
+        state.connection_mode = "bluetooth".to_string();
+        if let Some(mac) = &self.bt.device_mac {
+            state.sku = format!("BT SPP ({mac})");
+        } else {
+            state.sku = "BT SPP".to_string();
+        }
     }
 
-    /// Probes 2.4GHz Dongle first; if unavailable or headset isn't linked to dongle,
-    /// seamlessly connects via native Windows Bluetooth RFCOMM (`Airoha_APP`).
+    /// Probes 2.4GHz Dongle first normally; when actively running over Bluetooth,
+    /// checks Bluetooth first to avoid burning 2x280ms Dongle timeouts every 2.5s tick,
+    /// only re-checking the Dongle every 4th tick (~10s) or immediately if Bluetooth fails.
     fn probe_and_heartbeat(&mut self, state: &mut DeviceState) -> bool {
         let dongle_ok = self.dongle.ensure_connected();
         state.dongle_present = dongle_ok;
@@ -139,38 +255,46 @@ impl AkgTransport {
             state.firmware_dongle = "--".to_string();
         }
 
-        // 1. Prefer 2.4GHz Dongle when present & headset responds
-        if dongle_ok && self.ping_dongle(state) {
-            if self.bt.is_open() {
+        if self.active == ActiveLink::Bluetooth {
+            self.bt_probe_tick = self.bt_probe_tick.wrapping_add(1);
+            let check_dongle_now = dongle_ok && self.bt_probe_tick % 4 == 0;
+            if check_dongle_now && ping_link(&mut self.dongle, state, 280, 55) {
+                self.activate_dongle(state);
+                return true;
+            }
+            if self.bt.is_open() && !self.bt.is_device_still_connected() {
                 self.bt.disconnect();
             }
-            self.active = ActiveLink::Dongle;
-            state.connection_mode = "dongle".to_string();
-            if let Some(sku) = &self.dongle.sku {
-                state.sku = sku.clone();
+            if self.bt.ensure_connected(false) && ping_link(&mut self.bt, state, 400, 70) {
+                self.activate_bluetooth(state);
+                return true;
             }
-            return true;
-        }
-
-        // 2. Fallback / direct mode: Windows Bluetooth RFCOMM SPP
-        if self.bt.is_open() && !self.bt.is_device_still_connected() {
-            self.bt.disconnect();
-        }
-        if self.bt.ensure_connected(false) && self.ping_bluetooth(state) {
-            self.active = ActiveLink::Bluetooth;
-            state.connection_mode = "bluetooth".to_string();
-            if let Some(mac) = &self.bt.device_mac {
-                state.sku = format!("BT SPP ({mac})");
-            } else {
-                state.sku = "BT SPP".to_string();
+            // BT just failed — immediately check Dongle right away (don't wait 10s!)
+            if dongle_ok && !check_dongle_now && ping_link(&mut self.dongle, state, 280, 55) {
+                self.activate_dongle(state);
+                return true;
             }
-            return true;
+        } else {
+            // 1. Prefer 2.4GHz Dongle when present & headset responds
+            if dongle_ok && ping_link(&mut self.dongle, state, 280, 55) {
+                self.activate_dongle(state);
+                return true;
+            }
+            // 2. Fallback / direct mode: Windows Bluetooth RFCOMM SPP
+            if self.bt.is_open() && !self.bt.is_device_still_connected() {
+                self.bt.disconnect();
+            }
+            if self.bt.ensure_connected(false) && ping_link(&mut self.bt, state, 400, 70) {
+                self.activate_bluetooth(state);
+                return true;
+            }
         }
 
         if self.bt.is_open() {
             self.bt.disconnect();
         }
         self.active = ActiveLink::None;
+        self.bt_probe_tick = 0;
         state.connection_mode = "none".to_string();
         if let Some(sku) = &self.dongle.sku {
             if dongle_ok {
@@ -308,7 +432,9 @@ fn send_write_verified(
             return Ok(frames);
         }
         if attempt == 0 {
-            std::thread::sleep(Duration::from_millis(60));
+            if !t.switch_to_alternate_link() {
+                std::thread::sleep(Duration::from_millis(60));
+            }
         }
     }
     Err(if en {
@@ -531,17 +657,20 @@ fn update_tray_battery_icon(
         },
         state.connection_mode.clone(),
     );
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard == next_key {
-        return;
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == next_key {
+            return;
+        }
     }
-    *guard = next_key.clone();
-    drop(guard);
 
     if let Some(tray) = app.tray_by_id("main-tray") {
         let rgba = tray_icon::render_battery_tray_rgba(next_key.0, &next_key.1);
         let img = tauri::image::Image::new_owned(rgba, 32, 32);
-        let _ = tray.set_icon(Some(img));
+        if tray.set_icon(Some(img)).is_ok() {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = next_key;
+        }
     }
 }
 
@@ -1305,7 +1434,8 @@ fn main() {
                             if linked {
                                 consecutive_misses = 0;
                                 d.headset_connected = true;
-                                let force_resync = bg_resync.swap(false, Ordering::Relaxed);
+                                let force_resync = bg_resync.swap(false, Ordering::Relaxed)
+                                    || t.take_pending_resync();
                                 if !was_connected || force_resync || d.connection_mode != prev_mode {
                                     poll_full_state(&mut t, &mut d, &mc);
                                 } else {
@@ -1441,4 +1571,78 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running AKG N9 Hybrid for Windows");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeLink {
+        responses: Vec<Result<(Vec<RaceFrame>, Vec<u8>, u32), String>>,
+        idx: usize,
+    }
+
+    impl RaceTransport for FakeLink {
+        fn send_race_and_collect(
+            &mut self,
+            _race_cmd: &[u8],
+            _target_race_id: u16,
+            _timeout_ms: u64,
+        ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
+            let r = self
+                .responses
+                .get(self.idx)
+                .cloned()
+                .unwrap_or_else(|| Err("EXHAUSTED".to_string()));
+            self.idx += 1;
+            r
+        }
+    }
+
+    #[test]
+    fn test_ping_link_retries_once_and_updates_battery() {
+        let mut fake = FakeLink {
+            responses: vec![
+                Ok((
+                    vec![RaceFrame {
+                        frame_type: RACE_RESPONSE,
+                        race_id: RACE_TWS_GET_BATTERY,
+                        payload: vec![0x00],
+                    }],
+                    vec![],
+                    10,
+                )),
+                Ok((
+                    vec![RaceFrame {
+                        frame_type: RACE_INDICATION,
+                        race_id: RACE_TWS_GET_BATTERY,
+                        payload: vec![0x00, 0x00, 0x5A],
+                    }],
+                    vec![],
+                    28,
+                )),
+            ],
+            idx: 0,
+        };
+        let mut st = DeviceState::default();
+        assert!(ping_link(&mut fake, &mut st, 200, 1));
+        assert_eq!(st.battery, Some(90));
+        assert_eq!(st.latency_ms, 28);
+        assert_eq!(fake.idx, 2);
+    }
+
+    #[test]
+    fn test_ping_link_returns_false_after_two_failures() {
+        let mut fake = FakeLink {
+            responses: vec![
+                Err("HID_WRITE_FAILED".to_string()),
+                Err("HID_READ_FAILED".to_string()),
+            ],
+            idx: 0,
+        };
+        let mut st = DeviceState::default();
+        assert!(!ping_link(&mut fake, &mut st, 200, 1));
+        assert_eq!(st.battery, None);
+        assert_eq!(fake.idx, 2);
+    }
 }

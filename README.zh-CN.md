@@ -52,8 +52,8 @@
 
 ## 实机验证、Beta 说明与反馈渠道
 
-- **已验证环境**：AKG N9 Hybrid（澳行/国际版）· 耳机固件 **`v3.9.0`** · 2.4GHz 接收器固件 **`0.3.4`** · Windows 11 x64 —— **2.4GHz USB-C HID 与 Windows 原生蓝牙 RFCOMM 双模均已完成端到端实机读写与回读验证**。
-- 由于目前仅在单台硬件与固件组合上完成实测，**`v0.2.0-beta`** 以**公开测试版（Pre-release）**形式发布。
+- **已验证环境**：AKG N9 Hybrid（澳行/国际版）· 耳机固件 **`v3.9.0`** · 2.4GHz 接收器固件 **`0.3.4`** · Windows 11 x64 —— **2.4GHz USB-C HID 与 Windows 原生蓝牙 RFCOMM 双模均已完成端到端实机读写与回读验证**。各模块历史测试存档见 [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md)。
+- 由于目前仅在单台硬件与固件组合上完成实测，**`v0.2.1-beta`** 以**公开测试版（Pre-release）**形式发布。
 - **试用反馈渠道**：
   - **提交 Bug 反馈**：[填写 Bug 反馈表](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=bug_report.yml)
   - **固件兼容打卡 / 功能建议**：[提交兼容性报告或功能建议](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=firmware_compat.yml)

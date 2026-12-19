@@ -16,6 +16,7 @@ pub const RACE_SET_LR_BALANCE: u16 = 0x0036;      // 54
 pub const RACE_GET_LR_BALANCE: u16 = 0x0037;      // 55
 pub const RACE_SET_AUDIO_LIMITER: u16 = 0x0050;   // 80: Call Sound Level Optimizer set (AudioLimiter)
 pub const RACE_GET_AUDIO_LIMITER: u16 = 0x0051;   // 81: Call Sound Level Optimizer get (AudioLimiter)
+#[cfg(test)]
 pub const RACE_SET_CHAT_OPTIMIZER: u16 = 0x0052;  // 82: Legacy Chat Optimizer set
 pub const RACE_GET_CHAT_OPTIMIZER: u16 = 0x0053;  // 83: Legacy Chat Optimizer get
 pub const RACE_SET_AUDIO_SOURCE: u16 = 0x0054;    // 84
@@ -256,6 +257,68 @@ pub fn build_race_cmd(race_id: u16, payload: &[u8]) -> Vec<u8> {
     pkt.push(((race_id >> 8) & 0xFF) as u8);
     pkt.extend_from_slice(payload);
     pkt
+}
+
+/// Result of a single non-blocking or bounded transport read attempt.
+pub enum ReadChunk {
+    Data(usize),
+    Idle,
+    Err(&'static str),
+}
+
+pub fn is_final_race_frame(target_race_id: u16, frame: &RaceFrame) -> bool {
+    if target_race_id == RACE_TWS_GET_BATTERY
+        || target_race_id == RACE_GET_COLOR_INDEX
+        || target_race_id == RACE_FOTA_GET_VERSION
+    {
+        frame.frame_type == RACE_INDICATION
+    } else {
+        true
+    }
+}
+
+/// Shared RACE response collector used by both 2.4GHz USB HID and Windows Bluetooth RFCOMM.
+pub fn collect_race_response<F>(
+    target_race_id: u16,
+    timeout_ms: u64,
+    start: std::time::Instant,
+    mut read_chunk: F,
+) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String>
+where
+    F: FnMut(std::time::Duration, &mut [u8]) -> ReadChunk,
+{
+    let mut raw_stream = Vec::new();
+    let mut latency_ms = 0u32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut buf = [0u8; 512];
+
+    while std::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        match read_chunk(rem, &mut buf) {
+            ReadChunk::Err(code) => return Err(code.to_string()),
+            ReadChunk::Idle => continue,
+            ReadChunk::Data(n) => {
+                raw_stream.extend_from_slice(&buf[..n]);
+                let frames = parse_race_frames(&raw_stream);
+                for f in &frames {
+                    if f.race_id == target_race_id {
+                        if latency_ms == 0 {
+                            latency_ms = start.elapsed().as_millis() as u32;
+                        }
+                        if is_final_race_frame(target_race_id, f) {
+                            return Ok((frames, raw_stream, latency_ms));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let all_frames = parse_race_frames(&raw_stream);
+    if latency_ms == 0 {
+        latency_ms = start.elapsed().as_millis() as u32;
+    }
+    Ok((all_frames, raw_stream, latency_ms))
 }
 
 /// Extract all complete RACE response/indication frames (`05 5B ...` or `05 5D ...`) from a byte stream.
@@ -658,9 +721,11 @@ pub fn cmd_get_audio_limiter() -> Vec<u8> {
 pub fn cmd_set_audio_limiter(enabled: bool) -> Vec<u8> {
     build_race_cmd(RACE_SET_AUDIO_LIMITER, &[u8::from(enabled)])
 }
+#[cfg(test)]
 pub fn cmd_get_chat_optimizer() -> Vec<u8> {
     build_race_cmd(RACE_GET_CHAT_OPTIMIZER, &[])
 }
+#[cfg(test)]
 pub fn cmd_set_chat_optimizer(enabled: bool) -> Vec<u8> {
     build_race_cmd(RACE_SET_CHAT_OPTIMIZER, &[u8::from(enabled)])
 }
@@ -673,6 +738,7 @@ pub fn cmd_set_voice_eq_mode(mode: u8) -> Vec<u8> {
     build_race_cmd(RACE_SET_MMI_COMMON_CFG, &[19, 0, mode])
 }
 
+#[cfg(test)]
 pub fn cmd_get_mic_gain() -> Vec<u8> {
     build_race_cmd(RACE_GET_MIC_GAIN, &[])
 }
@@ -1185,5 +1251,47 @@ mod tests {
         assert_eq!(flat_pkt.len(), 131);
         let bass_pkt = cmd_set_realtime_peq(&preset_gains_for_category(9));
         assert!(bass_pkt.len() > 400);
+    }
+
+    #[test]
+    fn test_collect_race_response_waits_for_indication() {
+        let mut step = 0usize;
+        let ack = [0x05, 0x5B, 0x03, 0x00, 0xD6, 0x0C, 0x00];
+        let ind = [0x05, 0x5D, 0x05, 0x00, 0xD6, 0x0C, 0x00, 0x00, 0x55];
+        let (frames, _, _) = collect_race_response(
+            RACE_TWS_GET_BATTERY,
+            300,
+            std::time::Instant::now(),
+            |_rem, buf| {
+                step += 1;
+                match step {
+                    1 => {
+                        buf[..ack.len()].copy_from_slice(&ack);
+                        ReadChunk::Data(ack.len())
+                    }
+                    2 => ReadChunk::Idle,
+                    3 => {
+                        buf[..ind.len()].copy_from_slice(&ind);
+                        ReadChunk::Data(ind.len())
+                    }
+                    _ => ReadChunk::Idle,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].frame_type, RACE_INDICATION);
+        assert_eq!(frames[1].payload, vec![0x00, 0x00, 0x55]);
+    }
+
+    #[test]
+    fn test_collect_race_response_propagates_read_err() {
+        let res = collect_race_response(
+            RACE_DSP_ANC_CTRL,
+            200,
+            std::time::Instant::now(),
+            |_rem, _buf| ReadChunk::Err("BT_READ_FAILED"),
+        );
+        assert_eq!(res.unwrap_err(), "BT_READ_FAILED");
     }
 }

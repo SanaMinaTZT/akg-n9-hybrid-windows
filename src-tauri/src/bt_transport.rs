@@ -1,6 +1,6 @@
 #[cfg(windows)]
 mod win_bt {
-    use crate::protocol::{parse_race_frames, RaceFrame};
+    use crate::protocol::{collect_race_response, RaceFrame, ReadChunk};
     use std::mem::{size_of, zeroed};
     use std::sync::Once;
     use std::time::{Duration, Instant};
@@ -10,9 +10,10 @@ mod win_bt {
         BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
     };
     use windows_sys::Win32::Networking::WinSock::{
-        closesocket, connect, ioctlsocket, recv, select, send, socket, WSAStartup,
-        FD_SET, FIONBIO, INVALID_SOCKET, SOCKADDR, SOCKET, SOCKET_ERROR, SOCK_STREAM, TIMEVAL,
-        WSADATA,
+        closesocket, connect, getsockopt, ioctlsocket, recv, select, send, setsockopt, socket,
+        WSAGetLastError, WSAStartup, FD_SET, FIONBIO, INVALID_SOCKET, SOCKADDR, SOCKET,
+        SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_SNDTIMEO, TIMEVAL, WSADATA,
+        WSAEWOULDBLOCK,
     };
 
     const AF_BTH: u16 = 32;
@@ -211,11 +212,34 @@ mod win_bt {
                     };
                     let sel = select(0, std::ptr::null_mut(), &mut write_fds, &mut err_fds, &tv);
                     if sel > 0 && write_fds.fd_count > 0 && err_fds.fd_count == 0 {
-                        connected_ok = true;
+                        let mut so_err: i32 = 0;
+                        let mut so_len: i32 = size_of::<i32>() as i32;
+                        let gok = getsockopt(
+                            s,
+                            SOL_SOCKET,
+                            SO_ERROR,
+                            (&mut so_err as *mut i32) as *mut u8,
+                            &mut so_len,
+                        );
+                        if gok == 0 && so_err == 0 {
+                            connected_ok = true;
+                        }
                     }
                 }
 
                 if connected_ok {
+                    // Restore blocking mode after bounded non-blocking connect so large PEQ frames
+                    // cannot falsely fail with WSAEWOULDBLOCK, and apply a bounded send timeout.
+                    let mut blocking: u32 = 0;
+                    let _ = ioctlsocket(s, FIONBIO, &mut blocking);
+                    let snd_timeout_ms: u32 = 800;
+                    let _ = setsockopt(
+                        s,
+                        SOL_SOCKET,
+                        SO_SNDTIMEO,
+                        (&snd_timeout_ms as *const u32) as *const u8,
+                        size_of::<u32>() as i32,
+                    );
                     self.sock = Some(s);
                     self.device_mac = Some(dev.mac_str);
                     self.device_name = Some(dev.name);
@@ -274,7 +298,8 @@ mod win_bt {
             };
             let start = Instant::now();
 
-            // Write full RACE frame atomically over RFCOMM stream (handle partial sends cleanly)
+            // Write full RACE frame atomically over RFCOMM stream (handle partial sends & WSAEWOULDBLOCK cleanly)
+            let send_deadline = Instant::now() + Duration::from_millis(800);
             let mut sent = 0usize;
             while sent < race_cmd.len() {
                 let n = unsafe {
@@ -285,21 +310,36 @@ mod win_bt {
                         0,
                     )
                 };
-                if n <= 0 || n == SOCKET_ERROR {
+                if n == SOCKET_ERROR || n < 0 {
+                    let err = unsafe { WSAGetLastError() };
+                    if err == WSAEWOULDBLOCK && Instant::now() < send_deadline {
+                        let rem = send_deadline.saturating_duration_since(Instant::now());
+                        let wait_us = (rem.as_micros() as i32).clamp(5_000, 40_000);
+                        let ready = unsafe {
+                            let mut wfds: FD_SET = zeroed();
+                            wfds.fd_count = 1;
+                            wfds.fd_array[0] = s;
+                            let tv = TIMEVAL {
+                                tv_sec: 0,
+                                tv_usec: wait_us,
+                            };
+                            select(0, std::ptr::null_mut(), &mut wfds, std::ptr::null_mut(), &tv)
+                        };
+                        if ready >= 0 {
+                            continue;
+                        }
+                    }
+                    self.disconnect();
+                    return Err("BT_WRITE_FAILED".to_string());
+                }
+                if n == 0 {
                     self.disconnect();
                     return Err("BT_WRITE_FAILED".to_string());
                 }
                 sent += n as usize;
             }
 
-            let mut raw_stream = Vec::new();
-            let mut found_target = false;
-            let mut latency_ms = 0u32;
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-            let mut buf = [0u8; 512];
-
-            while Instant::now() < deadline {
-                let rem = deadline.saturating_duration_since(Instant::now());
+            let res = collect_race_response(target_race_id, timeout_ms, start, |rem, buf| {
                 let wait_us = (rem.as_micros() as i32).clamp(5_000, 40_000);
                 let ready = unsafe {
                     let mut rfds: FD_SET = zeroed();
@@ -312,56 +352,29 @@ mod win_bt {
                     select(0, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &tv)
                 };
                 if ready < 0 {
-                    self.disconnect();
-                    return Err("BT_READ_FAILED".to_string());
+                    return ReadChunk::Err("BT_READ_FAILED");
                 }
                 if ready == 0 {
-                    if found_target {
-                        break;
-                    }
-                    continue;
+                    return ReadChunk::Idle;
                 }
-
                 let n = unsafe { recv(s, buf.as_mut_ptr(), buf.len() as i32, 0) };
                 if n <= 0 {
-                    self.disconnect();
-                    return Err("BT_READ_FAILED".to_string());
+                    return ReadChunk::Err("BT_READ_FAILED");
                 }
-                raw_stream.extend_from_slice(&buf[..n as usize]);
-
-                let frames = parse_race_frames(&raw_stream);
-                for f in &frames {
-                    if f.race_id == target_race_id {
-                        if !found_target {
-                            latency_ms = start.elapsed().as_millis() as u32;
-                            found_target = true;
-                        }
-                        let is_final = if target_race_id == crate::protocol::RACE_TWS_GET_BATTERY
-                            || target_race_id == crate::protocol::RACE_GET_COLOR_INDEX
-                            || target_race_id == crate::protocol::RACE_FOTA_GET_VERSION
-                        {
-                            f.frame_type == crate::protocol::RACE_INDICATION
-                        } else {
-                            true
-                        };
-                        if is_final {
-                            return Ok((frames, raw_stream, latency_ms));
-                        }
-                    }
-                }
+                ReadChunk::Data(n as usize)
+            });
+            if res.is_err() {
+                self.disconnect();
             }
-
-            let all_frames = parse_race_frames(&raw_stream);
-            if latency_ms == 0 {
-                latency_ms = start.elapsed().as_millis() as u32;
-            }
-            Ok((all_frames, raw_stream, latency_ms))
+            res
         }
     }
 }
 
 #[cfg(windows)]
-pub use win_bt::{find_akg_bt_devices, BluetoothTransport};
+pub use win_bt::BluetoothTransport;
+#[cfg(all(test, windows))]
+pub use win_bt::find_akg_bt_devices;
 
 #[cfg(all(test, windows))]
 mod bt_live_tests {
@@ -477,11 +490,14 @@ mod bt_live_tests {
         let _ = bt.send_race_and_collect(&cmd_set_lr_balance(orig_bal_on, orig_bal), RACE_SET_LR_BALANCE, 400);
         println!("  [OK] BT L/R Balance (84..116) write+readback verified");
 
-        // 6. Real-time 10-band PEQ (480+ bytes single RFCOMM frame!) over BT
-        let peq = cmd_set_realtime_peq(&preset_gains_for_category(7));
-        let (peq_r, _, peq_lat) = bt.send_race_and_collect(&peq, RACE_DSP_REALTIME_PEQ, 800).unwrap();
-        assert_eq!(peq_r.iter().find(|f| f.race_id == RACE_DSP_REALTIME_PEQ).unwrap().payload[0], 0);
-        println!("  [OK] BT 10-band Real-Time PEQ ({peq_lat}ms, status=0x00)");
+        // 6. Burst real-time 10-band PEQ (5x consecutive 480+ byte frames!) to verify blocking RFCOMM send
+        for i in 0..5 {
+            let cat = if i % 2 == 0 { 9 } else { 7 };
+            let peq = cmd_set_realtime_peq(&preset_gains_for_category(cat));
+            let (peq_r, _, peq_lat) = bt.send_race_and_collect(&peq, RACE_DSP_REALTIME_PEQ, 800).unwrap();
+            assert_eq!(peq_r.iter().find(|f| f.race_id == RACE_DSP_REALTIME_PEQ).unwrap().payload[0], 0);
+            println!("  [OK] BT 10-band PEQ burst {}/5 ({}B, {peq_lat}ms, status=0x00)", i + 1, peq.len());
+        }
         println!("=== WINDOWS BLUETOOTH RFCOMM FULL WRITE+READBACK VERIFIED ===");
     }
 }
