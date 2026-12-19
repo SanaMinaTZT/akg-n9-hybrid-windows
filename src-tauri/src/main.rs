@@ -82,15 +82,35 @@ fn ping_link<T: RaceTransport>(
     false
 }
 
+const PEQ_MIN_WRITE_GAP_MS: u64 = 300;
+const BT_FAILOVER_MIN_TIMEOUT_MS: u64 = 700;
+
+fn peq_cooldown_remaining(last_write: Option<Instant>, now: Instant, min_gap: Duration) -> Duration {
+    match last_write {
+        Some(prev) => min_gap.saturating_sub(now.saturating_duration_since(prev)),
+        None => Duration::ZERO,
+    }
+}
+
+fn failover_timeout_ms(alt: ActiveLink, base_timeout_ms: u64) -> u64 {
+    match alt {
+        ActiveLink::Bluetooth => base_timeout_ms.max(BT_FAILOVER_MIN_TIMEOUT_MS),
+        ActiveLink::Dongle => base_timeout_ms.max(300),
+        ActiveLink::None => base_timeout_ms,
+    }
+}
+
 /// Unified dual-mode transport: automatically prefers 2.4GHz USB-C Dongle HID when linked,
 /// seamlessly fails over to native Windows Bluetooth RFCOMM (`Airoha_APP`) on both heartbeat
-/// and command paths, and avoids wasted Dongle timeouts while actively running over Bluetooth.
+/// and command paths, avoids wasted Dongle timeouts while actively running over Bluetooth,
+/// and enforces a minimum cooldown between real-time PEQ uploads to protect the headset DSP.
 struct AkgTransport {
     dongle: DongleTransport,
     bt: BluetoothTransport,
     active: ActiveLink,
     bt_probe_tick: u32,
     pending_resync: bool,
+    last_peq_write: Option<Instant>,
 }
 
 impl AkgTransport {
@@ -101,7 +121,20 @@ impl AkgTransport {
             active: ActiveLink::None,
             bt_probe_tick: 0,
             pending_resync: false,
+            last_peq_write: None,
         }
+    }
+
+    fn enforce_peq_cooldown(&mut self) {
+        let wait = peq_cooldown_remaining(
+            self.last_peq_write,
+            Instant::now(),
+            Duration::from_millis(PEQ_MIN_WRITE_GAP_MS),
+        );
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        self.last_peq_write = Some(Instant::now());
     }
 
     fn take_pending_resync(&mut self) -> bool {
@@ -118,12 +151,13 @@ impl AkgTransport {
         }
     }
 
-    fn try_send_on(
+    fn try_send_on_opts(
         &mut self,
         link: ActiveLink,
         race_cmd: &[u8],
         target_race_id: u16,
         timeout_ms: u64,
+        allow_bt_wake: bool,
     ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
         match link {
             ActiveLink::Dongle => {
@@ -134,10 +168,7 @@ impl AkgTransport {
                     .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
             }
             ActiveLink::Bluetooth => {
-                if self.bt.is_open() && !self.bt.is_device_still_connected() {
-                    self.bt.disconnect();
-                }
-                if !self.bt.ensure_connected(false) {
+                if !self.bt.is_open() && !self.bt.ensure_connected(allow_bt_wake) {
                     return Err("BT_NOT_CONNECTED".to_string());
                 }
                 self.bt
@@ -157,12 +188,14 @@ impl AkgTransport {
             .unwrap_or_else(|| "--".to_string());
         match self.active {
             ActiveLink::Dongle => {
+                state.headset_connected = true;
                 state.connection_mode = "dongle".to_string();
                 if let Some(sku) = &self.dongle.sku {
                     state.sku = sku.clone();
                 }
             }
             ActiveLink::Bluetooth => {
+                state.headset_connected = true;
                 state.connection_mode = "bluetooth".to_string();
                 if let Some(mac) = &self.bt.device_mac {
                     state.sku = format!("BT SPP ({mac})");
@@ -186,10 +219,9 @@ impl AkgTransport {
         };
         let alt_responsive = match alt {
             ActiveLink::Bluetooth => {
-                if self.bt.is_open() && !self.bt.is_device_still_connected() {
-                    self.bt.disconnect();
-                }
-                self.bt.ensure_connected(false) && ping_link(&mut self.bt, state, 400, 70)
+                let connected =
+                    self.bt.ensure_connected(false) || self.bt.ensure_connected(true);
+                connected && ping_link(&mut self.bt, state, 650, 80)
             }
             ActiveLink::Dongle => {
                 self.dongle.ensure_connected() && ping_link(&mut self.dongle, state, 280, 55)
@@ -238,7 +270,7 @@ impl AkgTransport {
         };
 
         let mut primary_timeout_res: Option<(Vec<RaceFrame>, Vec<u8>, u32)> = None;
-        let primary_err = match self.try_send_on(primary, race_cmd, target_race_id, timeout_ms) {
+        let primary_err = match self.try_send_on_opts(primary, race_cmd, target_race_id, timeout_ms, false) {
             Ok(res) => {
                 let matched = res
                     .0
@@ -272,7 +304,14 @@ impl AkgTransport {
         };
 
         if let Some(alt) = secondary {
-            if let Ok(res) = self.try_send_on(alt, race_cmd, target_race_id, timeout_ms) {
+            let alt_timeout = failover_timeout_ms(alt, timeout_ms);
+            let mut alt_res = self.try_send_on_opts(alt, race_cmd, target_race_id, alt_timeout, false);
+            if matches!(alt_res, Err(ref e) if e == "BT_NOT_CONNECTED") && alt == ActiveLink::Bluetooth {
+                // Windows BluetoothFindFirstDevice fConnected flag can lag briefly after dongle unplug;
+                // attempt one direct RFCOMM connect on an explicit failover command.
+                alt_res = self.try_send_on_opts(alt, race_cmd, target_race_id, alt_timeout, true);
+            }
+            if let Ok(res) = alt_res {
                 let matched = res
                     .0
                     .iter()
@@ -346,10 +385,7 @@ impl AkgTransport {
                 self.activate_dongle(state);
                 return true;
             }
-            if self.bt.is_open() && !self.bt.is_device_still_connected() {
-                self.bt.disconnect();
-            }
-            if self.bt.ensure_connected(false) && ping_link(&mut self.bt, state, 400, 70) {
+            if self.bt.ensure_connected(false) && ping_link(&mut self.bt, state, 500, 70) {
                 self.activate_bluetooth(state);
                 return true;
             }
@@ -365,10 +401,7 @@ impl AkgTransport {
                 return true;
             }
             // 2. Fallback / direct mode: Windows Bluetooth RFCOMM SPP
-            if self.bt.is_open() && !self.bt.is_device_still_connected() {
-                self.bt.disconnect();
-            }
-            if self.bt.ensure_connected(false) && ping_link(&mut self.bt, state, 400, 70) {
+            if self.bt.ensure_connected(false) && ping_link(&mut self.bt, state, 500, 70) {
                 self.activate_bluetooth(state);
                 return true;
             }
@@ -994,6 +1027,7 @@ fn set_eq_preset(app: AppHandle, state: State<'_, AppState>, category_id: i32) -
     } else {
         let gains = preset_gains_for_category(category_id);
         let slot = d.peq_active_slot.max(1);
+        t.enforce_peq_cooldown();
         let _ = t.send_race_and_collect(&cmd_set_peq_group_idx(slot), RACE_MMI_SET_ENUM, 200);
         let peq_pkt = cmd_set_realtime_peq(&gains);
         send_write_verified(&mut t, &mut d, &peq_pkt, RACE_DSP_REALTIME_PEQ, 900, "实时 PEQ 写入", "Real-time PEQ upload", en)?;
@@ -1017,6 +1051,7 @@ fn set_custom_eq(app: AppHandle, state: State<'_, AppState>, gains: Vec<f32>) ->
     let mut t = state.transport.lock().map_err(|e| e.to_string())?;
     let mut d = state.device.lock().map_err(|e| e.to_string())?;
     let slot = d.peq_active_slot.max(1);
+    t.enforce_peq_cooldown();
     let _ = t.send_race_and_collect(&cmd_set_peq_group_idx(slot), RACE_MMI_SET_ENUM, 200);
     let peq_pkt = cmd_set_realtime_peq(&arr);
     send_write_verified(&mut t, &mut d, &peq_pkt, RACE_DSP_REALTIME_PEQ, 900, "自定义 10 段 EQ 写入", "Custom 10-band EQ upload", en)?;
@@ -1731,7 +1766,8 @@ fn main() {
                     }
                     was_connected = snapshot.headset_connected;
 
-                    std::thread::sleep(Duration::from_millis(2500));
+                    let sleep_ms = if snapshot.headset_connected { 2500 } else { 1000 };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
 
@@ -1884,5 +1920,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "INVALID_RACE_LEN");
         assert_eq!(t.active, ActiveLink::None);
+    }
+
+    #[test]
+    fn test_peq_cooldown_and_failover_timeout_math() {
+        let base = Instant::now();
+        let min_gap = Duration::from_millis(PEQ_MIN_WRITE_GAP_MS);
+        assert_eq!(peq_cooldown_remaining(None, base, min_gap), Duration::ZERO);
+        assert_eq!(
+            peq_cooldown_remaining(Some(base), base + Duration::from_millis(80), min_gap),
+            Duration::from_millis(220)
+        );
+        assert_eq!(
+            peq_cooldown_remaining(Some(base), base + Duration::from_millis(350), min_gap),
+            Duration::ZERO
+        );
+        assert_eq!(failover_timeout_ms(ActiveLink::Bluetooth, 260), 700);
+        assert_eq!(failover_timeout_ms(ActiveLink::Bluetooth, 900), 900);
+        assert_eq!(failover_timeout_ms(ActiveLink::Dongle, 220), 300);
     }
 }

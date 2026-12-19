@@ -144,15 +144,6 @@ mod win_bt {
             self.sock.is_some()
         }
 
-        pub fn is_device_still_connected(&self) -> bool {
-            let Some(mac) = &self.device_mac else {
-                return false;
-            };
-            find_akg_bt_devices()
-                .iter()
-                .any(|d| d.connected && &d.mac_str == mac)
-        }
-
         pub fn disconnect(&mut self) {
             if let Some(s) = self.sock.take() {
                 unsafe {
@@ -506,13 +497,17 @@ mod bt_live_tests {
         let _ = bt.send_race_and_collect(&cmd_set_lr_balance(orig_bal_on, orig_bal), RACE_SET_LR_BALANCE, 400);
         println!("  [OK] BT L/R Balance (84..116) write+readback verified");
 
-        // 6. Burst real-time 10-band PEQ (5x consecutive 480+ byte frames!) to verify blocking RFCOMM send
-        for i in 0..5 {
+        // 6. Spaced real-time 10-band PEQ (3x 480+ byte frames, 350ms gap) to verify blocking
+        // RFCOMM send without overflowing the Airoha AB1585 DSP.
+        for i in 0..3 {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
             let cat = if i % 2 == 0 { 9 } else { 7 };
             let peq = cmd_set_realtime_peq(&preset_gains_for_category(cat));
             let (peq_r, _, peq_lat) = bt.send_race_and_collect(&peq, RACE_DSP_REALTIME_PEQ, 800).unwrap();
             assert_eq!(peq_r.iter().find(|f| f.race_id == RACE_DSP_REALTIME_PEQ).unwrap().payload[0], 0);
-            println!("  [OK] BT 10-band PEQ burst {}/5 ({}B, {peq_lat}ms, status=0x00)", i + 1, peq.len());
+            println!("  [OK] BT 10-band PEQ write {}/3 ({}B, {peq_lat}ms, status=0x00)", i + 1, peq.len());
         }
         println!("=== WINDOWS BLUETOOTH RFCOMM FULL WRITE+READBACK VERIFIED ===");
     }

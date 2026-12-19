@@ -8,7 +8,7 @@
 
 ## 1. Automated Unit Tests (CI & Local)
 
-Command: `cd src-tauri && cargo test` (`12/12` PASS, `0` warnings)
+Command: `cd src-tauri && cargo test` (`13/13` PASS, `0` warnings)
 
 | Module / Test | Scope | Status | Last Verified | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -24,6 +24,7 @@ Command: `cd src-tauri && cargo test` (`12/12` PASS, `0` warnings)
 | `tests::test_ping_link_returns_false_after_two_failures` | Generic `ping_link<T>` offline return after 2 failed attempts | **PASS** | `v0.2.2-beta` | Zero false online state |
 | `tests::test_mark_offline_clears_transient_state` | Clears `connection_mode`, `battery`, `color_auto`, `paired_devices`, and stale FW | **PASS** | `v0.2.2-beta` | Consistent offline transition |
 | `tests::test_frame_matches_invalid_race_len_never_touches_hardware` | Empty cmd fails immediately without opening USB/BT links | **PASS** | `v0.2.2-beta` | Zero hardware side effects |
+| `tests::test_peq_cooldown_and_failover_timeout_math` | Enforces `300ms` PEQ write cooldown and `700ms`/`300ms` failover timeout floors | **PASS** | `v0.2.3-beta` | Protects AB1585 DSP & BT failover |
 
 ---
 
@@ -69,8 +70,8 @@ Command: `cd src-tauri && cargo test live_bt_rfcomm_probe -- --ignored --nocaptu
 | Spatial 3D (`0x0012`/`0x0013`, `1/2/3`) | Write + readback + restore | **PASS** | `v0.2.2-beta` | Official enum `1=Music, 2=Movie, 3=Game` |
 | L/R Balance (`0x0036`/`0x0037`, `84..116`) | Write + readback + restore | **PASS** | `v0.2.2-beta` | Official range `-16..+16` |
 | AudioSource (`0x0055`) + Multipoint Paired BT List (`0x0066`) | Live read | **PASS** | `v0.2.2-beta` | 3 peers returned; 2 simultaneously connected (`active=true` vs `active=false`) |
-| **Blocking Socket + `SO_ERROR` + `SO_RCVTIMEO` + 5× PEQ Burst** | Live burst stress | **PASS** | `v0.2.2-beta` | `611B/371B/611B/371B/611B` in 26–35ms, all `status=0x00` |
-| **Command-path Dongle→BT Unplug Failover** | Manual live | **PENDING** | `v0.2.2-beta` | Physically unplug 2.4GHz dongle and click any toggle to confirm instant BT switch |
+| **Blocking Socket + `SO_ERROR` + `SO_RCVTIMEO` + 3× Spaced PEQ (`350ms` gap)** | Live write stress | **PASS** | `v0.2.3-beta` | `611B/371B/611B` in 27–45ms, `status=0x00`; 0ms-gap 5× burst caused DSP hang & was replaced by `300ms` backend cooldown + `350ms` test spacing; subsequent 2.4GHz HID diag passed |
+| **Command-path Dongle→BT Unplug Failover** | Manual live | **PASS** | `v0.2.3-beta` | User verified unplugging 2.4GHz dongle switches cleanly to BT after raising failover timeout (`700ms`), `fConnected`-lag wake retry, removing premature socket teardown, and shortening offline poll sleep (`1000ms`) |
 
 ---
 
@@ -86,7 +87,7 @@ Command: `cd src-tauri && cargo test live_bt_rfcomm_probe -- --ignored --nocaptu
 | Check | Status | Last Verified | Notes |
 | :--- | :--- | :--- | :--- |
 | `npm run build` (`tsc && vite build`) | **PASS** | `v0.2.2-beta` | Clean TypeScript & Vite build |
-| `cargo test` (`0` compiler warnings) | **PASS** | `v0.2.2-beta` | `12/12` unit tests |
-| Minimal CSP (`tauri.conf.json`) + Least-Privilege Capabilities | **PASS** | `v0.2.2-beta` | `main` vs `secondary` (`flyout`/`toast`) split |
-| Split CI Workflow (`contents: read` build / `contents: write` release) | **PASS (pending push)** | `v0.2.2-beta` | Adds tag↔version match & hard-fails if `$nsis` missing |
-| Windows 11 App Icon (`16..256` ICO + PNGs) | **PASS** | `v0.2.1-beta` | Multi-size PNG-in-ICO |
+| `cargo test` (`0` compiler warnings) | **PASS** | `v0.2.3-beta` | `13/13` unit tests |
+| Minimal CSP (`tauri.conf.json`) + Least-Privilege Capabilities | **PASS** | `v0.2.3-beta` | `main` vs `secondary` (`flyout`/`toast`) split |
+| Split CI Workflow (`contents: read` build / `contents: write` release) | **PASS** | `v0.2.3-beta` | Verified green on `v0.2.2-beta` release |
+| Windows 11 App Icon (`16..256` ICO + PNGs) | **PASS** | `v0.2.3-beta` | Updated to N9 Hybrid white-on-obsidian-amber headphone icon (512px supersampled) |

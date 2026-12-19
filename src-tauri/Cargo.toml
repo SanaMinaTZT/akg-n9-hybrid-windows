@@ -1,6 +1,6 @@
 [package]
 name = "akg-n9-hybrid-windows"
-version = "0.2.2"
+version = "0.2.3"
 description = "Open-source Windows Studio Console for AKG N9 Hybrid"
 authors = ["AKG N9 Hybrid for Windows Contributors"]
 edition = "2021"
