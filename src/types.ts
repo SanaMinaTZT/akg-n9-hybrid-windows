@@ -81,6 +81,11 @@ export interface DeviceState {
   capabilities: FirmwareCapabilities;
 }
 
+export interface ToastPayload extends DeviceState {
+  kind?: 'connect' | 'low-battery';
+  batteryThreshold?: number | null;
+}
+
 export interface EqPreset {
   id: number;
   name: string;

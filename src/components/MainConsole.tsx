@@ -5,7 +5,9 @@ import {
   AlertCircle,
   Bluetooth,
   CheckCircle2,
+  ClipboardCopy,
   Cpu,
+  FolderOpen,
   Hand,
   Languages,
   Lock,
@@ -67,18 +69,52 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
   const [feedback, setFeedback] = useState<CmdFeedback | null>(null);
   const [confirmPowerOff, setConfirmPowerOff] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
   const timerRef = useRef<number | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
   const slowTimerRef = useRef<number | null>(null);
   const slowBusyRef = useRef(false);
 
   useEffect(() => {
+    invoke<boolean>('get_autostart_enabled')
+      .then((on) => setAutostartEnabled(Boolean(on)))
+      .catch(() => {});
     return () => {
       if (timerRef.current) window.clearTimeout(timerRef.current);
       if (confirmTimerRef.current) window.clearTimeout(confirmTimerRef.current);
       if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current);
     };
   }, []);
+
+  const handleToggleAutostart = async (next: boolean) => {
+    setAutostartEnabled(next);
+    try {
+      const saved = await invoke<boolean>('set_autostart_enabled', { enabled: next });
+      setAutostartEnabled(saved);
+      showFeedback(true, saved ? t.fbAutostartOn : t.fbAutostartOff);
+    } catch (err) {
+      setAutostartEnabled(!next);
+      showFeedback(false, String(err), 3600);
+    }
+  };
+
+  const handleOpenLogs = async () => {
+    try {
+      await invoke<string>('open_log_dir');
+    } catch {
+      showFeedback(false, t.fbLogOpenFail, 3200);
+    }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    try {
+      const summary = await invoke<string>('get_diagnostics_summary');
+      await navigator.clipboard.writeText(summary);
+      showFeedback(true, t.fbDiagCopied, 3000);
+    } catch (err) {
+      showFeedback(false, String(err), 3600);
+    }
+  };
 
   const isRangeCommitKey = (key: string) =>
     key === 'ArrowLeft' ||
@@ -220,6 +256,7 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                   ? 'standby'
                   : 'offline'
             }`}
+            title={state.headsetConnected ? t.rttTip : undefined}
           >
             <span className="dot" />
             {state.headsetConnected
@@ -1188,7 +1225,7 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
           {activeTab === 'device' && (
             <>
               {/* Card 1: Ear-Cup Gestures */}
-              <div className={`glass-card panel-card ${!caps.gestures ? 'cap-disabled' : ''}`}>
+              <div className={`glass-card panel-card tab3-card ${!caps.gestures ? 'cap-disabled' : ''}`}>
                 <div className="card-head">
                   <div className="card-title">
                     <Hand size={15} className="amber-text" />
@@ -1250,7 +1287,7 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
               </div>
 
               {/* Card 2: Voice Prompts */}
-              <div className={`glass-card panel-card ${!caps.voicePrompts ? 'cap-disabled' : ''}`}>
+              <div className={`glass-card panel-card tab3-card ${!caps.voicePrompts ? 'cap-disabled' : ''}`}>
                 <div className="card-head">
                   <div className="card-title">
                     {state.voicePromptOn ? (
@@ -1307,7 +1344,7 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
               </div>
 
               {/* Card 3: Firmware Identity, Live Capabilities & Maintenance */}
-              <div className="glass-card panel-card">
+              <div className="glass-card panel-card tab3-card">
                 <div className="card-head">
                   <div className="card-title">
                     <Cpu size={15} className="amber-text" />
@@ -1384,6 +1421,29 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                     <RotateCcw size={13} />
                     <span>{confirmReset ? t.btnFactoryResetConfirm : t.btnFactoryReset}</span>
                   </button>
+                </div>
+
+                <div className="sys-row">
+                  <label className="inline-toggle sys-toggle" title={t.autostartTip}>
+                    <span>{t.autostartLabel}</span>
+                    <input
+                      type="checkbox"
+                      checked={autostartEnabled}
+                      onChange={(e) => handleToggleAutostart(e.target.checked)}
+                    />
+                    <span className="switch-ui" />
+                  </label>
+
+                  <div className="sys-actions">
+                    <button className="maint-btn compact" onClick={handleOpenLogs}>
+                      <FolderOpen size={13} />
+                      <span>{t.btnOpenLogs}</span>
+                    </button>
+                    <button className="maint-btn compact" onClick={handleCopyDiagnostics}>
+                      <ClipboardCopy size={13} />
+                      <span>{t.btnCopyDiag}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </>

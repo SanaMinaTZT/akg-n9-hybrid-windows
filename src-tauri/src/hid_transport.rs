@@ -364,7 +364,7 @@ mod win_hid {
                 timeout_ms,
                 start,
                 |_rem, buf| {
-                    std::thread::sleep(Duration::from_millis(12));
+                    std::thread::sleep(Duration::from_millis(4));
                     let mut in_buf = [0u8; 62];
                     in_buf[0] = 0x07;
                     let r_ok = unsafe {

@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_log;
+mod autostart;
 mod bt_transport;
 mod hid_transport;
 mod protocol;
 mod tray_icon;
 
+use app_log::AppLogger;
 use bt_transport::BluetoothTransport;
 use hid_transport::DongleTransport;
 use protocol::*;
+use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -111,6 +115,7 @@ struct AkgTransport {
     bt_probe_tick: u32,
     pending_resync: bool,
     last_peq_write: Option<Instant>,
+    logger: Option<AppLogger>,
 }
 
 impl AkgTransport {
@@ -122,7 +127,12 @@ impl AkgTransport {
             bt_probe_tick: 0,
             pending_resync: false,
             last_peq_write: None,
+            logger: None,
         }
+    }
+
+    fn set_logger(&mut self, logger: AppLogger) {
+        self.logger = Some(logger);
     }
 
     fn enforce_peq_cooldown(&mut self) {
@@ -323,6 +333,12 @@ impl AkgTransport {
                     self.active = alt;
                     self.bt_probe_tick = 0;
                     self.pending_resync = true;
+                    if let Some(ref log) = self.logger {
+                        log.info(
+                            "failover",
+                            &format!("{primary:?} ({primary_err}) -> {alt:?} ok"),
+                        );
+                    }
                     return Ok(res);
                 }
             }
@@ -334,11 +350,18 @@ impl AkgTransport {
         if let Some(res) = primary_timeout_res {
             return Ok(res);
         }
-        Err(if primary_err == "DONGLE_NOT_CONNECTED" || primary_err == "BT_NOT_CONNECTED" {
+        let err_code = if primary_err == "DONGLE_NOT_CONNECTED" || primary_err == "BT_NOT_CONNECTED" {
             "NO_LINK_CONNECTED".to_string()
         } else {
             primary_err
-        })
+        };
+        if let Some(ref log) = self.logger {
+            log.warn(
+                "transport",
+                &format!("cmd=0x{target_race_id:04X} primary={primary:?} err={err_code}"),
+            );
+        }
+        Err(err_code)
     }
 
     fn activate_dongle(&mut self, state: &mut DeviceState) {
@@ -418,9 +441,57 @@ impl AkgTransport {
     }
 }
 
+struct LowBatteryTracker {
+    notified_20: bool,
+    notified_10: bool,
+}
+
+impl LowBatteryTracker {
+    fn new() -> Self {
+        Self {
+            notified_20: false,
+            notified_10: false,
+        }
+    }
+
+    /// Fires once at <=20% and once at <=10% (never double-fires on jump from 30%->10%),
+    /// with 10%-step-aware hysteresis (>=30% clears 20%, >=20% clears 10%) so 10%-quantized
+    /// headset firmware never misses a threshold or spams reconnects.
+    fn update(&mut self, battery: u8) -> Option<u8> {
+        if battery >= 30 {
+            self.notified_20 = false;
+            self.notified_10 = false;
+            return None;
+        }
+        if battery >= 20 {
+            self.notified_10 = false;
+        }
+        if battery <= 10 && !self.notified_10 {
+            self.notified_10 = true;
+            self.notified_20 = true;
+            return Some(10);
+        }
+        if battery <= 20 && !self.notified_20 {
+            self.notified_20 = true;
+            return Some(20);
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToastPayload {
+    #[serde(flatten)]
+    state: DeviceState,
+    kind: &'static str,
+    battery_threshold: Option<u8>,
+}
+
 struct AppState {
     transport: Arc<Mutex<AkgTransport>>,
     device: Arc<Mutex<DeviceState>>,
+    logger: AppLogger,
     focus_lock_24g: Arc<AtomicBool>,
     manual_color: Arc<Mutex<Option<String>>>,
     poll_pause_until: Arc<Mutex<Instant>>,
@@ -757,9 +828,14 @@ fn position_bottom_right(window: &tauri::WebviewWindow, width: i32, height: i32,
     }
 }
 
-fn show_connect_toast(app: &AppHandle, state: &DeviceState, toast_gen: &Arc<AtomicU64>) {
+fn show_toast_payload(
+    app: &AppHandle,
+    payload: ToastPayload,
+    toast_gen: &Arc<AtomicU64>,
+    duration_ms: u64,
+) {
     let my_gen = toast_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = app.emit("akg://state", state.clone());
+    let _ = app.emit("akg://state", payload.state.clone());
     if let Some(toast) = app.get_webview_window("toast") {
         let scale = toast.scale_factor().unwrap_or(1.0);
         position_bottom_right(
@@ -769,11 +845,11 @@ fn show_connect_toast(app: &AppHandle, state: &DeviceState, toast_gen: &Arc<Atom
             (64.0 * scale) as i32,
         );
         let _ = toast.show();
-        let _ = toast.emit("akg://toast-show", state.clone());
+        let _ = toast.emit("akg://toast-show", payload);
         let app_clone = app.clone();
         let gen_clone = Arc::clone(toast_gen);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(4200));
+            std::thread::sleep(Duration::from_millis(duration_ms));
             if gen_clone.load(Ordering::SeqCst) == my_gen {
                 if let Some(w) = app_clone.get_webview_window("toast") {
                     let _ = w.hide();
@@ -781,6 +857,37 @@ fn show_connect_toast(app: &AppHandle, state: &DeviceState, toast_gen: &Arc<Atom
             }
         });
     }
+}
+
+fn show_connect_toast(app: &AppHandle, state: &DeviceState, toast_gen: &Arc<AtomicU64>) {
+    show_toast_payload(
+        app,
+        ToastPayload {
+            state: state.clone(),
+            kind: "connect",
+            battery_threshold: None,
+        },
+        toast_gen,
+        4200,
+    );
+}
+
+fn show_low_battery_toast(
+    app: &AppHandle,
+    state: &DeviceState,
+    threshold: u8,
+    toast_gen: &Arc<AtomicU64>,
+) {
+    show_toast_payload(
+        app,
+        ToastPayload {
+            state: state.clone(),
+            kind: "low-battery",
+            battery_threshold: Some(threshold),
+        },
+        toast_gen,
+        5500,
+    );
 }
 
 fn build_tray_menu(app: &AppHandle, en: bool) -> tauri::Result<Menu<tauri::Wry>> {
@@ -1502,6 +1609,103 @@ fn preview_connect_toast(app: AppHandle, state: State<'_, AppState>) {
     }
 }
 
+#[tauri::command]
+fn get_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        autostart::is_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_autostart_enabled(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        autostart::set_enabled(enabled).map_err(|e| {
+            state.logger.error("autostart", &format!("toggle={enabled} err={e}"));
+            e
+        })?;
+        state.logger.info("autostart", &format!("enabled={enabled}"));
+        Ok(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        let _ = enabled;
+        Err("UNSUPPORTED_OS".to_string())
+    }
+}
+
+#[tauri::command]
+fn open_log_dir(state: State<'_, AppState>) -> Result<String, String> {
+    let Some(dir) = state.logger.dir_path() else {
+        return Err("LOG_DIR_UNAVAILABLE".to_string());
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("OPEN_LOG_DIR_FAILED:{e}"))?;
+    }
+    Ok(state.logger.report_log_location())
+}
+
+#[tauri::command]
+fn get_diagnostics_summary(state: State<'_, AppState>) -> Result<String, String> {
+    let log_info = state.logger.info_snapshot();
+    let d = state.device.lock().map_err(|e| e.to_string())?.clone();
+    let lines = state.logger.recent_lines(25);
+    let mode = &d.connection_mode;
+    let bat = d
+        .battery
+        .map(|b| format!("{b}%"))
+        .unwrap_or_else(|| "--".to_string());
+    let link_label = if mode == "bluetooth" {
+        "BT SPP (MAC redacted)"
+    } else if d.sku.contains("0x20D8") {
+        "USB 0x20D8"
+    } else if d.sku.contains("0x20D9") {
+        "USB 0x20D9 (Dongle)"
+    } else {
+        "none"
+    };
+    let recent = if lines.is_empty() {
+        "(empty)".to_string()
+    } else {
+        lines.join("\n")
+    };
+    Ok(format!(
+        "### AKG N9 Hybrid for Windows Diagnostics\n\
+         - **App Version**: `v{}`\n\
+         - **OS / Arch**: `{}` / `{}`\n\
+         - **Connection**: `{mode}` ({link_label})\n\
+         - **Headset FW / Dongle FW**: `{}` / `{}`\n\
+         - **Battery**: `{bat}` · **Control RTT**: `{}ms`\n\
+         - **Log File**: `{}` (writable={}, {} B)\n\
+         \n```text\n{recent}\n```",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        d.firmware_headset,
+        d.firmware_dongle,
+        d.latency_ms,
+        state.logger.report_log_location(),
+        log_info.writable,
+        log_info.file_size_bytes,
+    ))
+}
+
+#[tauri::command]
+fn get_log_info(state: State<'_, AppState>) -> app_log::LogInfo {
+    state.logger.info_snapshot()
+}
+
 fn main() {
     #[cfg(windows)]
     let _single_instance_mutex = match acquire_single_instance_or_focus_existing() {
@@ -1524,6 +1728,7 @@ fn main() {
     let last_flyout_blur: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let lang = Arc::new(Mutex::new("zh".to_string()));
 
+    let start_minimized = autostart::has_minimized_arg(&std::env::args().collect::<Vec<_>>());
     let bg_transport = Arc::clone(&transport);
     let bg_device = Arc::clone(&device);
     let bg_focus = Arc::clone(&focus_lock_24g);
@@ -1540,21 +1745,38 @@ fn main() {
     let flyout_blur = Arc::clone(&last_flyout_blur);
 
     tauri::Builder::default()
-        .manage(AppState {
-            transport,
-            device,
-            focus_lock_24g,
-            manual_color,
-            poll_pause_until,
-            need_full_resync,
-            reset_was_connected,
-            state_seq,
-            toast_gen,
-            tray_icon_gen,
-            last_tray_icon_key,
-            lang,
-        })
         .setup(move |app| {
+            let local_data = app.path().app_local_data_dir().ok();
+            let logger = AppLogger::init(local_data);
+            logger.info(
+                "app",
+                &format!(
+                    "v{} started (os={} arch={} minimized={})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    start_minimized
+                ),
+            );
+            if let Ok(mut t) = transport.lock() {
+                t.set_logger(logger.clone());
+            }
+            let bg_logger = logger.clone();
+            app.manage(AppState {
+                transport,
+                device,
+                logger,
+                focus_lock_24g,
+                manual_color,
+                poll_pause_until,
+                need_full_resync,
+                reset_was_connected,
+                state_seq,
+                toast_gen,
+                tray_icon_gen,
+                last_tray_icon_key,
+                lang,
+            });
             let menu = build_tray_menu(app.handle(), false)?;
 
             let _tray = TrayIconBuilder::with_id("main-tray")
@@ -1612,6 +1834,10 @@ fn main() {
                 .build(app)?;
 
             if let Some(main_win) = app.get_webview_window("main") {
+                if !start_minimized {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
                 let mw = main_win.clone();
                 main_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1638,10 +1864,12 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let mut was_connected = false;
+                let mut prev_logged_mode = String::from("none");
                 let mut first_run = true;
                 let mut consecutive_misses: u8 = 0;
                 let mut poll_tick: u32 = 0;
                 let mut last_auto_toast: Option<Instant> = None;
+                let mut low_bat = LowBatteryTracker::new();
 
                 loop {
                     let paused = bg_pause
@@ -1753,6 +1981,22 @@ fn main() {
                         let _ = handle.emit("akg://state", snapshot.clone());
                     }
 
+                    if snapshot.connection_mode != prev_logged_mode {
+                        bg_logger.info(
+                            "link",
+                            &format!(
+                                "{} -> {} (hs_fw={} dg_fw={} bat={:?} rtt={}ms)",
+                                prev_logged_mode,
+                                snapshot.connection_mode,
+                                snapshot.firmware_headset,
+                                snapshot.firmware_dongle,
+                                snapshot.battery,
+                                snapshot.latency_ms
+                            ),
+                        );
+                        prev_logged_mode = snapshot.connection_mode.clone();
+                    }
+
                     // Show connection popup ONLY on a genuine offline -> online transition
                     // (never spam on initial launch when main console is already open, and enforce 30s cooldown).
                     if snapshot.headset_connected && !was_connected && !is_initial {
@@ -1762,6 +2006,16 @@ fn main() {
                         if cooldown_ok {
                             last_auto_toast = Some(Instant::now());
                             show_connect_toast(&handle, &snapshot, &bg_toast_gen);
+                        }
+                    } else if snapshot.headset_connected {
+                        if let Some(bat) = snapshot.battery {
+                            if let Some(threshold) = low_bat.update(bat) {
+                                bg_logger.warn(
+                                    "battery",
+                                    &format!("low battery alert triggered: bat={bat}% threshold={threshold}%"),
+                                );
+                                show_low_battery_toast(&handle, &snapshot, threshold, &bg_toast_gen);
+                            }
                         }
                     }
                     was_connected = snapshot.headset_connected;
@@ -1810,6 +2064,11 @@ fn main() {
             factory_reset_headset,
             open_main_console,
             preview_connect_toast,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            open_log_dir,
+            get_diagnostics_summary,
+            get_log_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AKG N9 Hybrid for Windows");
@@ -1938,5 +2197,21 @@ mod tests {
         assert_eq!(failover_timeout_ms(ActiveLink::Bluetooth, 260), 700);
         assert_eq!(failover_timeout_ms(ActiveLink::Bluetooth, 900), 900);
         assert_eq!(failover_timeout_ms(ActiveLink::Dongle, 220), 300);
+    }
+
+    #[test]
+    fn test_low_battery_tracker_hysteresis() {
+        let mut t = LowBatteryTracker::new();
+        assert_eq!(t.update(80), None);
+        assert_eq!(t.update(30), None);
+        assert_eq!(t.update(20), Some(20));
+        assert_eq!(t.update(20), None); // no spam on same reading
+        assert_eq!(t.update(10), Some(10));
+        assert_eq!(t.update(10), None);
+        assert_eq!(t.update(20), None); // resets 10% flag, keeps 20% latched
+        assert_eq!(t.update(10), Some(10));
+        assert_eq!(t.update(30), None); // recovers >=30%, resets both
+        assert_eq!(t.update(10), Some(10)); // jump 30%->10% fires 10% once (not double 20%+10%)
+        assert_eq!(t.update(20), None);
     }
 }

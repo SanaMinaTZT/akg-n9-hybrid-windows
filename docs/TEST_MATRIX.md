@@ -8,7 +8,7 @@
 
 ## 1. Automated Unit Tests (CI & Local)
 
-Command: `cd src-tauri && cargo test` (`13/13` PASS, `0` warnings)
+Command: `cd src-tauri && cargo test` (`20/20` PASS, `0` warnings)
 
 | Module / Test | Scope | Status | Last Verified | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -25,6 +25,13 @@ Command: `cd src-tauri && cargo test` (`13/13` PASS, `0` warnings)
 | `tests::test_mark_offline_clears_transient_state` | Clears `connection_mode`, `battery`, `color_auto`, `paired_devices`, and stale FW | **PASS** | `v0.2.2-beta` | Consistent offline transition |
 | `tests::test_frame_matches_invalid_race_len_never_touches_hardware` | Empty cmd fails immediately without opening USB/BT links | **PASS** | `v0.2.2-beta` | Zero hardware side effects |
 | `tests::test_peq_cooldown_and_failover_timeout_math` | Enforces `300ms` PEQ write cooldown and `700ms`/`300ms` failover timeout floors | **PASS** | `v0.2.3-beta` | Protects AB1585 DSP & BT failover |
+| `tests::test_low_battery_tracker_hysteresis` | Fires once at `<=20%` / `<=10%` with `10%`-step-aware hysteresis (`>=30%`/`>=20%`) | **PASS** | `v0.3.0-beta` | Zero double-fire or reconnect spam |
+| `app_log::tests::test_candidate_log_dirs_fallback_order_and_dedup` | Cross-PC log dir fallback (`app_local_data_dir` → `%LOCALAPPDATA%` → `%TEMP%`) | **PASS** | `v0.3.0-beta` | Works on any Windows user profile |
+| `app_log::tests::test_redact_macs_masks_middle_octets_only` | Masks `AA:BB:CC:DD:EE:FF` → `AA:BB:**:**:EE:FF` in logs & diagnostics | **PASS** | `v0.3.0-beta` | Safe for public GitHub Issues |
+| `app_log::tests::test_rotate_if_needed_moves_file_to_backup` | Rotates `akg.log` → `akg.log.1` cleanly on Windows before exceeding `1 MiB` | **PASS** | `v0.3.0-beta` | Bounded disk usage (`<= 2 MiB`) |
+| `app_log::tests::test_sanitize_log_path_hides_windows_username` | Replaces profile prefix with `%LOCALAPPDATA%` / `%TEMP%` in Issue snippets | **PASS** | `v0.3.0-beta` | Prevents username leak |
+| `autostart::tests::test_format_run_command_quotes_spaces_and_rejects_bad_paths` | Quotes exe paths with spaces + `--minimized`, rejects empty/NUL/quotes | **PASS** | `v0.3.0-beta` | Safe `HKCU\...\Run` entry |
+| `autostart::tests::test_has_minimized_arg` | Parses `--minimized` startup flag cleanly | **PASS** | `v0.3.0-beta` | Silent tray boot |
 
 ---
 
@@ -77,8 +84,8 @@ Command: `cd src-tauri && cargo test live_bt_rfcomm_probe -- --ignored --nocaptu
 
 ## 4. UI Visual & DOM Audit (Headless Edge CDP)
 
-- **Last Full Audit**: `v0.2.2-beta` (12 views: `tab1/2/3` × `zh/en`, `tab1_bt` × `zh/en`, `flyout` × `zh/en`, `toast` × `zh/en`) — **0** DOM/overflow/switch-collapse issues, **0** console/runtime errors.
-- Verified new 3-state color chip (`自动 · 曜石黑` / `Auto · Obsidian Black`), accessible keyboard-focusable switches, and `TrayFlyout` battery formatting.
+- **Last Full Audit**: `v0.3.0-beta` (12 views: `tab1/2/3` × `zh/en`, `tab1_bt` × `zh/en`, `flyout` × `zh/en`, `toast` × `zh/en`) — **0** DOM/overflow/switch-collapse issues, **0** console/runtime errors.
+- Visually inspected `tab3_zh.png` & `tab3_en.png` (new `Launch at Login`, `Open Logs`, `Copy Diagnostics` row fits with `0px` overflow after `.tab3-card` vertical compaction).
 
 ---
 
@@ -86,8 +93,8 @@ Command: `cd src-tauri && cargo test live_bt_rfcomm_probe -- --ignored --nocaptu
 
 | Check | Status | Last Verified | Notes |
 | :--- | :--- | :--- | :--- |
-| `npm run build` (`tsc && vite build`) | **PASS** | `v0.2.2-beta` | Clean TypeScript & Vite build |
-| `cargo test` (`0` compiler warnings) | **PASS** | `v0.2.3-beta` | `13/13` unit tests |
-| Minimal CSP (`tauri.conf.json`) + Least-Privilege Capabilities | **PASS** | `v0.2.3-beta` | `main` vs `secondary` (`flyout`/`toast`) split |
-| Split CI Workflow (`contents: read` build / `contents: write` release) | **PASS** | `v0.2.3-beta` | Verified green on `v0.2.2-beta` release |
+| `npm run build` (`tsc && vite build`) | **PASS** | `v0.3.0-beta` | Clean TypeScript & Vite build |
+| `cargo test` (`0` compiler warnings) | **PASS** | `v0.3.0-beta` | `20/20` unit tests (local app kept untouched) |
+| Minimal CSP (`tauri.conf.json`) + Least-Privilege Capabilities | **PASS** | `v0.3.0-beta` | `main` vs `secondary` (`flyout`/`toast`) split |
+| Split CI Workflow (`contents: read` build / `contents: write` release) | **PASS** | `v0.3.0-beta` | Verified green on `v0.2.3-beta` release |
 | Windows 11 App Icon (`16..256` ICO + PNGs) | **PASS** | `v0.2.3-beta` | Updated to N9 Hybrid white-on-obsidian-amber headphone icon (512px supersampled) |

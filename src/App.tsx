@@ -6,7 +6,7 @@ import { ConnectToast } from './components/ConnectToast';
 import { MainConsole } from './components/MainConsole';
 import { TrayFlyout } from './components/TrayFlyout';
 import { Lang, loadSavedColor, loadSavedLang, saveLang } from './i18n';
-import { DEFAULT_STATE, DeviceState } from './types';
+import { DEFAULT_STATE, DeviceState, ToastPayload } from './types';
 
 export const App: React.FC = () => {
   const [label] = useState<string>(() => getCurrentWindow().label);
@@ -14,6 +14,8 @@ export const App: React.FC = () => {
   const [lang, setLang] = useState<Lang>(() => loadSavedLang());
   const [refreshing, setRefreshing] = useState(false);
   const [toastAnimKey, setToastAnimKey] = useState(0);
+  const [toastKind, setToastKind] = useState<'connect' | 'low-battery'>('connect');
+  const [toastThreshold, setToastThreshold] = useState<number | null>(null);
   const draggingRef = useRef(false);
 
   const setDragging = useCallback((active: boolean) => {
@@ -66,8 +68,10 @@ export const App: React.FC = () => {
         setState(ev.payload);
       }
     });
-    const unlistenToast = listen<DeviceState>('akg://toast-show', (ev) => {
+    const unlistenToast = listen<ToastPayload>('akg://toast-show', (ev) => {
       setState(ev.payload);
+      setToastKind(ev.payload.kind === 'low-battery' ? 'low-battery' : 'connect');
+      setToastThreshold(ev.payload.batteryThreshold ?? null);
       setToastAnimKey((k) => k + 1);
     });
     const unlistenLang = listen<string>('akg://lang', (ev) => {
@@ -94,7 +98,15 @@ export const App: React.FC = () => {
     );
   }
   if (label === 'toast') {
-    return <ConnectToast state={state} animKey={toastAnimKey} lang={lang} />;
+    return (
+      <ConnectToast
+        state={state}
+        animKey={toastAnimKey}
+        lang={lang}
+        kind={toastKind}
+        batteryThreshold={toastThreshold}
+      />
+    );
   }
   return (
     <MainConsole

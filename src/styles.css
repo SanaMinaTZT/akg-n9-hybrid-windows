@@ -966,6 +966,80 @@ input:checked + .switch-ui::after {
   animation: toastEnter 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+.toast-shell.low-bat {
+  border-color: rgba(245, 166, 35, 0.65);
+}
+
+.toast-shell.critical-bat {
+  background:
+    radial-gradient(240px circle at 50% 42%, rgba(239, 68, 68, 0.2), transparent 68%),
+    linear-gradient(180deg, #231618, #141013);
+  border-color: rgba(239, 68, 68, 0.65);
+}
+
+.toast-badge.critical-bat {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.toast-bat.low-bat .toast-bat-num {
+  color: #f87171;
+}
+
+.sys-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sys-toggle {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.sys-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.maint-btn.compact {
+  padding: 5px 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.tab3-card {
+  padding: 11px 14px;
+  gap: 8px;
+}
+
+.tab3-card .gesture-grid .seg-btn {
+  padding: 5px 0;
+}
+
+.tab3-card .inline-toggle {
+  padding-top: 6px;
+}
+
+.tab3-card .right-cup-note {
+  padding: 5px 10px;
+}
+
+.tab3-card .fw-meta-box {
+  padding: 6px 10px;
+}
+
+.tab3-card .maint-btn {
+  padding: 6px 10px;
+}
+
 @keyframes toastEnter {
   from {
     opacity: 0;
