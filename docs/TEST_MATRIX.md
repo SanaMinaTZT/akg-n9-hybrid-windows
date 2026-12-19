@@ -60,18 +60,17 @@ Command: `cd src-tauri && cargo test live_bt_rfcomm_probe -- --ignored --nocaptu
 
 | Feature / RACE ID | Verification Type | Status | Last Verified | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| RFCOMM SPP connect (`Airoha_APP` UUID) | Live connect | **PASS** | `v0.2.0-beta` | Connected <0.5s, zero extra drivers |
-| Battery (`0x0CD6` `0x5D`) & Headset FW (`0x1C07` `0x5D`) | Live read | **PASS** | `v0.2.0-beta` | 33–72ms |
-| Auto Color Index (`0x000E` `0x5D`) | Live read | **PASS** | `v0.2.0-beta` | `color_auto = true` (19ms, BT only) |
-| ANC status (`0x0901`) & mode cmd (`0x0E06`) | Live read / ACK | **PASS (ACK)** | `v0.2.0-beta` | Off-head returned `0x01`; on-head BT check pending |
-| Sound Level Optimizer (`0x0050`/`0x0051` AudioLimiter) | Write + readback + restore | **PASS** | `v0.2.0-beta` | Official ID verified |
-| Call Audio Profile (`0x2C82`/`0x2C83` `mod=19`, `8/9`) | Write + readback + restore | **PASS** | `v0.2.0-beta` | Verified |
-| Spatial 3D (`0x0012`/`0x0013`, `1/2/3`) | Write + readback + restore | **PASS** | `v0.2.0-beta` | Official enum `1=Music, 2=Movie, 3=Game` |
-| L/R Balance (`0x0036`/`0x0037`, `84..116`) | Write + readback + restore | **PASS** | `v0.2.0-beta` | Official range `-16..+16` |
-| AudioSource (`0x0055`) + Paired BT List (`0x0066`) | Live read | **PASS** | `v0.2.0-beta` | Returned 3 paired peers |
-| 10-Band Real-Time PEQ (`0x0E03`, single write) | Write | **PASS** | `v0.2.0-beta` | `status=0x00` (36ms) |
-| **Blocking Socket + `SO_ERROR` + `SO_RCVTIMEO` + 5× PEQ Burst** | Live burst stress | **PENDING** | `v0.2.2-beta` | Windows BT radio was off during build — re-run when BT is enabled |
-| **Command-path Dongle→BT Unplug Failover** | Manual live | **PENDING** | `v0.2.2-beta` | Unplug 2.4GHz dongle and click any toggle to verify instant BT switch |
+| RFCOMM SPP connect (`Airoha_APP` UUID, `SO_ERROR` + blocking) | Live connect | **PASS** | `v0.2.2-beta` | Connected <0.5s, zero extra drivers |
+| Battery (`0x0CD6` `0x5D`) & Headset FW (`0x1C07` `0x5D`) | Live read | **PASS** | `v0.2.2-beta` | `90%` (37ms), `v3.9.0` (36ms) |
+| Auto Color Index (`0x000E` `0x5D`) | Live read | **PASS** | `v0.2.2-beta` | `color_auto = true` (30ms, BT only) |
+| ANC status (`0x0901`) & mode write (`0x0E06` → `ambient`) | On-head write + readback | **PASS** | `v0.2.2-beta` | 31ms, readback verified |
+| Sound Level Optimizer (`0x0050`/`0x0051` AudioLimiter) | Write + readback + restore | **PASS** | `v0.2.2-beta` | Official ID verified |
+| Call Audio Profile (`0x2C82`/`0x2C83` `mod=19`, `8/9`) | Write + readback + restore | **PASS** | `v0.2.2-beta` | Verified |
+| Spatial 3D (`0x0012`/`0x0013`, `1/2/3`) | Write + readback + restore | **PASS** | `v0.2.2-beta` | Official enum `1=Music, 2=Movie, 3=Game` |
+| L/R Balance (`0x0036`/`0x0037`, `84..116`) | Write + readback + restore | **PASS** | `v0.2.2-beta` | Official range `-16..+16` |
+| AudioSource (`0x0055`) + Multipoint Paired BT List (`0x0066`) | Live read | **PASS** | `v0.2.2-beta` | 3 peers returned; 2 simultaneously connected (`active=true` vs `active=false`) |
+| **Blocking Socket + `SO_ERROR` + `SO_RCVTIMEO` + 5× PEQ Burst** | Live burst stress | **PASS** | `v0.2.2-beta` | `611B/371B/611B/371B/611B` in 26–35ms, all `status=0x00` |
+| **Command-path Dongle→BT Unplug Failover** | Manual live | **PENDING** | `v0.2.2-beta` | Physically unplug 2.4GHz dongle and click any toggle to confirm instant BT switch |
 
 ---
 
