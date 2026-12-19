@@ -1,0 +1,1239 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod hid_transport;
+mod protocol;
+
+use hid_transport::DongleTransport;
+use protocol::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
+
+struct AppState {
+    transport: Arc<Mutex<DongleTransport>>,
+    device: Arc<Mutex<DeviceState>>,
+    focus_lock_24g: Arc<AtomicBool>,
+    manual_color: Arc<Mutex<Option<String>>>,
+    poll_pause_until: Arc<Mutex<Instant>>,
+    need_full_resync: Arc<AtomicBool>,
+    toast_gen: Arc<AtomicU64>,
+    lang: Arc<Mutex<String>>, // "zh" | "en"
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_or_focus_existing() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let mutex_name: Vec<u16> = OsStr::new("Local\\AKG_Studio_SingleInstance_v1")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let h = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
+    if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = OsStr::new("AKG Studio • N9 Hybrid")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let hwnd = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        return None;
+    }
+    Some(h)
+}
+
+/// Reliable battery + link heartbeat ping with 1 immediate retry on transient USB/RF jitter.
+fn ping_battery(transport: &mut DongleTransport, state: &mut DeviceState) -> bool {
+    for attempt in 0..2 {
+        if let Ok((frames, _, lat)) =
+            transport.send_race_and_collect(&cmd_get_battery(), RACE_TWS_GET_BATTERY, 300)
+        {
+            let mut got = false;
+            for f in &frames {
+                if f.race_id == RACE_TWS_GET_BATTERY && f.frame_type == RACE_INDICATION {
+                    got = true;
+                }
+                apply_frame(state, f);
+            }
+            if got {
+                state.latency_ms = lat.max(1);
+                return true;
+            }
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    false
+}
+
+fn is_en(lang: &Arc<Mutex<String>>) -> bool {
+    lang.lock().map(|l| l.as_str() == "en").unwrap_or(false)
+}
+
+fn localize_transport_err(code: &str, en: bool) -> String {
+    match code {
+        "DONGLE_NOT_CONNECTED" => {
+            if en { "AKG N9 2.4GHz USB-C Dongle is not connected".to_string() }
+            else { "AKG N9 2.4GHz USB-C 接收器未连接".to_string() }
+        }
+        "HID_WRITE_FAILED" => {
+            if en { "USB HID write failed — dongle may have been unplugged".to_string() }
+            else { "USB HID 写入失败，接收器可能已拔出".to_string() }
+        }
+        "HID_READ_FAILED" => {
+            if en { "USB HID read interrupted — dongle may have been unplugged".to_string() }
+            else { "USB HID 读取中断，接收器可能已拔出".to_string() }
+        }
+        "INVALID_RACE_LEN" => {
+            if en { "Invalid RACE packet length".to_string() }
+            else { "RACE 指令长度非法".to_string() }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn send_write_verified(
+    t: &mut DongleTransport,
+    cmd: &[u8],
+    race_id: u16,
+    timeout_ms: u64,
+    label_zh: &str,
+    label_en: &str,
+    en: bool,
+) -> Result<Vec<RaceFrame>, String> {
+    let label = if en { label_en } else { label_zh };
+    for attempt in 0..2 {
+        let (frames, _, _) = t
+            .send_race_and_collect(cmd, race_id, timeout_ms)
+            .map_err(|e| localize_transport_err(&e, en))?;
+        if let Some(resp) = frames.iter().find(|f| f.race_id == race_id) {
+            // RACE_MMI_SET_ENUM (0x0900) response layout is [mod_id_L, mod_id_H, status]
+            let status_opt = if race_id == RACE_MMI_SET_ENUM && resp.payload.len() >= 3 {
+                Some(resp.payload[2])
+            } else {
+                resp.payload.first().copied()
+            };
+            if let Some(status) = status_opt {
+                if status != 0 {
+                    return Err(if en {
+                        format!("{label} rejected by headset (status=0x{status:02X})")
+                    } else {
+                        format!("{label}被耳机拒绝 (status=0x{status:02X})")
+                    });
+                }
+            }
+            return Ok(frames);
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    Err(if en {
+        format!("{label}: no response from headset — ensure it is powered on")
+    } else {
+        format!("{label}无硬件响应，请确认耳机已开机并连接 2.4GHz")
+    })
+}
+
+fn pause_polling_for(pause_until: &Arc<Mutex<Instant>>, ms: u64) {
+    if let Ok(mut until) = pause_until.lock() {
+        let target = Instant::now() + Duration::from_millis(ms);
+        if target > *until {
+            *until = target;
+        }
+    }
+}
+
+fn poll_full_state(
+    transport: &mut DongleTransport,
+    state: &mut DeviceState,
+    manual_color: &Option<String>,
+) {
+    let present = transport.ensure_connected();
+    state.dongle_present = present;
+    if let Some(ver) = &transport.firmware_ver {
+        state.firmware_dongle = ver.clone();
+    } else {
+        state.firmware_dongle = "--".to_string();
+    }
+    if let Some(sku) = &transport.sku {
+        state.sku = sku.clone();
+    } else {
+        state.sku = "--".to_string();
+    }
+    if !present {
+        state.headset_connected = false;
+        state.battery = None;
+        state.firmware_headset = "--".to_string();
+        return;
+    }
+
+    transport.drain_buffer();
+
+    let got_battery = ping_battery(transport, state);
+    state.headset_connected = got_battery;
+    if !got_battery {
+        state.battery = None;
+        return;
+    }
+
+    let prev_fw = state.firmware_headset.clone();
+
+    // Query Headset FW first so we only reset capability flags when a different FW/unit connects
+    if let Ok((frames, _, _)) =
+        transport.send_race_and_collect(&cmd_get_headset_fw(), RACE_FOTA_GET_VERSION, 320)
+    {
+        for f in &frames {
+            apply_frame(state, f);
+        }
+    }
+
+    let fw_changed = prev_fw == "--" || (state.firmware_headset != "--" && state.firmware_headset != prev_fw);
+    if fw_changed {
+        state.capabilities = FirmwareCapabilities {
+            hi_res: false,
+            adaptive_anc: false,
+            auto_comp: false,
+            auto_play_pause: false,
+            max_vol_limiter: false,
+            smart_audio_video: false,
+            silent_now: false,
+            call_settings: false,
+            voice_prompts: false,
+            personi_fi: false,
+            gestures: false,
+        };
+    }
+
+    let queries: Vec<(Vec<u8>, u16, u64)> = vec![
+        (cmd_get_color_index(), RACE_GET_COLOR_INDEX, 120),
+        (cmd_get_anc_status(), RACE_MMI_GET_ENUM, 200),
+        (cmd_get_aa_level(), RACE_MMI_GET_ENUM, 200),
+        (cmd_get_adaptive_anc(), RACE_DSP_ANC_GAIN_CTRL, 200),
+        (cmd_get_auto_comp(), RACE_DSP_FULL_ADAPTIVE_ANC, 200),
+        (cmd_get_peq_index(), RACE_MMI_GET_ENUM, 200),
+        (cmd_get_hires(), RACE_GET_HIRES_AUDIO, 200),
+        (cmd_get_spatial_3d(), RACE_GET_3D_SPATIAL, 200),
+        (cmd_get_low_vol_eq(), RACE_GET_LOW_VOL_EQ, 200),
+        (cmd_get_personi_fi(), RACE_GET_PERSONIFI, 200),
+        (cmd_get_smart_talk(), RACE_GET_SMART_TALK, 200),
+        (cmd_get_lr_balance(), RACE_GET_LR_BALANCE, 200),
+        (cmd_get_voice_aware_state(), RACE_GET_MMI_COMMON_CFG, 200),
+        (cmd_get_voice_aware_level(), RACE_GET_MMI_COMMON_CFG, 200),
+        (cmd_get_auto_power_off(), RACE_GET_MMI_COMMON_CFG, 200),
+        (cmd_get_auto_play_pause(), RACE_GET_MMI_COMMON_CFG, 200),
+        (cmd_get_max_vol_limiter(), RACE_GET_SAFE_SOUND, 200),
+        (cmd_get_smart_audio_video(), RACE_SEND_KEY_EVENT, 240),
+        (cmd_get_silent_now(), RACE_GET_SILENT_NOW, 200),
+        (cmd_get_chat_optimizer(), RACE_GET_CHAT_OPTIMIZER, 200),
+        (cmd_get_voice_eq_mode(), RACE_GET_MMI_COMMON_CFG, 200),
+        (cmd_get_mic_gain(), RACE_GET_MIC_GAIN, 200),
+        (cmd_get_voice_prompt(), RACE_MMI_GET_ENUM, 200),
+        (cmd_get_voice_prompt_lang(), RACE_GET_MMI_COMMON_CFG, 200),
+        (cmd_get_headset_gestures(), RACE_NVKEY_READ_V2, 240),
+        (cmd_get_audio_source(), RACE_GET_AUDIO_SOURCE, 220),
+        (cmd_get_paired_bt_list(), RACE_GET_PAIRED_BT_LIST, 360),
+    ];
+
+    for (cmd, id, timeout) in queries {
+        let mut matched = false;
+        for attempt in 0..2 {
+            if let Ok((frames, raw, _)) = transport.send_race_and_collect(&cmd, id, timeout) {
+                for f in &frames {
+                    if f.race_id == id {
+                        matched = true;
+                    }
+                    apply_frame(state, f);
+                }
+                if id == RACE_GET_AUDIO_SOURCE && state.paired_devices.is_empty() {
+                    let peers = extract_bt_device_names_from_raw(&raw);
+                    if !peers.is_empty() {
+                        state.paired_devices = peers;
+                    }
+                }
+            }
+            if matched || id == RACE_GET_COLOR_INDEX {
+                break;
+            }
+            if attempt == 0 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    if let Some(override_color) = manual_color {
+        state.color = override_color.clone();
+    }
+}
+
+fn position_bottom_right(window: &tauri::WebviewWindow, width: i32, height: i32, margin_bottom: i32) {
+    if let Ok(Some(monitor)) = window.primary_monitor() {
+        let size = monitor.size();
+        let x = (size.width as i32) - width - 16;
+        let y = (size.height as i32) - height - margin_bottom;
+        let _ = window.set_position(PhysicalPosition::new(x.max(0), y.max(0)));
+    }
+}
+
+fn show_connect_toast(app: &AppHandle, state: &DeviceState, toast_gen: &Arc<AtomicU64>) {
+    let my_gen = toast_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = app.emit("akg://state", state.clone());
+    if let Some(toast) = app.get_webview_window("toast") {
+        let scale = toast.scale_factor().unwrap_or(1.0);
+        position_bottom_right(
+            &toast,
+            (340.0 * scale) as i32,
+            (230.0 * scale) as i32,
+            (64.0 * scale) as i32,
+        );
+        let _ = toast.show();
+        let _ = toast.emit("akg://toast-show", state.clone());
+        let app_clone = app.clone();
+        let gen_clone = Arc::clone(toast_gen);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(4200));
+            if gen_clone.load(Ordering::SeqCst) == my_gen {
+                if let Some(w) = app_clone.get_webview_window("toast") {
+                    let _ = w.hide();
+                }
+            }
+        });
+    }
+}
+
+fn build_tray_menu(app: &AppHandle, en: bool) -> tauri::Result<Menu<tauri::Wry>> {
+    let (t_open, t_flyout, t_toast, t_quit) = if en {
+        (
+            "Open AKG Studio Console",
+            "Show Quick Flyout",
+            "Preview Connection Toast",
+            "Quit AKG Studio",
+        )
+    } else {
+        (
+            "打开 AKG Studio 主控台",
+            "显示快捷悬浮窗",
+            "预览连接动画弹窗",
+            "退出 AKG Studio",
+        )
+    };
+    let open_item = MenuItem::with_id(app, "open", t_open, true, None::<&str>)?;
+    let flyout_item = MenuItem::with_id(app, "flyout", t_flyout, true, None::<&str>)?;
+    let toast_item = MenuItem::with_id(app, "toast", t_toast, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", t_quit, true, None::<&str>)?;
+    Menu::with_items(app, &[&open_item, &flyout_item, &toast_item, &quit_item])
+}
+
+fn update_tray_tooltip(app: &AppHandle, state: &DeviceState, en: bool) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let tip = if state.headset_connected {
+            format!(
+                "AKG N9 Hybrid • {}% • {}",
+                state.battery.unwrap_or(0),
+                state.anc_mode.to_uppercase()
+            )
+        } else if state.dongle_present {
+            if en {
+                "AKG N9 Hybrid • Dongle Ready (Headset Off)".to_string()
+            } else {
+                "AKG N9 Hybrid • 接收器待命 (耳机未开机)".to_string()
+            }
+        } else if en {
+            "AKG Studio • 2.4GHz Dongle Not Found".to_string()
+        } else {
+            "AKG Studio • 未检测到 2.4GHz 接收器".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+// --- Tauri IPC Commands ---
+
+#[tauri::command]
+fn get_device_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<DeviceState, String> {
+    if !force_refresh.unwrap_or(false) {
+        let d = state.device.lock().map_err(|e| e.to_string())?;
+        return Ok(d.clone());
+    }
+    pause_polling_for(&state.poll_pause_until, 2500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    let mc = state.manual_color.lock().map_err(|e| e.to_string())?.clone();
+    d.focus_lock_24g = state.focus_lock_24g.load(Ordering::Relaxed);
+    poll_full_state(&mut t, &mut d, &mc);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    update_tray_tooltip(&app, &snap, en);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_language(app: AppHandle, state: State<'_, AppState>, lang: String) -> Result<String, String> {
+    let norm = if lang == "en" { "en" } else { "zh" }.to_string();
+    {
+        let mut l = state.lang.lock().map_err(|e| e.to_string())?;
+        *l = norm.clone();
+    }
+    let en = norm == "en";
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        if let Ok(menu) = build_tray_menu(&app, en) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+    if let Ok(d) = state.device.lock() {
+        update_tray_tooltip(&app, &d, en);
+    }
+    let _ = app.emit("akg://lang", norm.clone());
+    Ok(norm)
+}
+
+#[tauri::command]
+fn set_anc_mode(app: AppHandle, state: State<'_, AppState>, mode: String) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1800);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_anc_mode(&mode), RACE_DSP_ANC_CTRL, 260, "降噪模式切换", "ANC mode switch", en)?;
+    d.anc_mode = mode.clone();
+    if mode == "ambient" {
+        if let Ok((frames, _, _)) = t.send_race_and_collect(&cmd_get_aa_level(), RACE_MMI_GET_ENUM, 120) {
+            for f in &frames {
+                apply_frame(&mut d, f);
+            }
+        }
+    } else if mode == "anc" {
+        std::thread::sleep(Duration::from_millis(80));
+        if let Ok((frames, _, _)) = t.send_race_and_collect(&cmd_get_anc_status(), RACE_MMI_GET_ENUM, 160) {
+            for f in &frames {
+                if f.race_id == RACE_MMI_GET_ENUM && f.payload.len() >= 6 && f.payload[0] == 5 && f.payload[2] == 0 {
+                    let lvl = (f.payload[4] as u16) | ((f.payload[5] as u16) << 8);
+                    if (1..=7).contains(&lvl) {
+                        d.anc_level = lvl as u8;
+                    }
+                }
+            }
+        }
+        if let Ok((frames, _, _)) = t.send_race_and_collect(&cmd_get_adaptive_anc(), RACE_DSP_ANC_GAIN_CTRL, 160) {
+            for f in &frames {
+                apply_frame(&mut d, f);
+            }
+        }
+    } else {
+        d.adaptive_anc = false;
+    }
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    update_tray_tooltip(&app, &snap, en);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_anc_level(app: AppHandle, state: State<'_, AppState>, level: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_anc_level(level), RACE_DSP_ANC_CTRL, 240, "降噪/环境声强度", "ANC / Ambient level", en)?;
+    d.anc_level = level.clamp(1, 7);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_adaptive_anc(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 2000);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    if d.anc_mode != "anc" {
+        send_write_verified(&mut t, &cmd_set_anc_mode("anc"), RACE_DSP_ANC_CTRL, 260, "切换至主动降噪", "Switch to ANC", en)?;
+        d.anc_mode = "anc".to_string();
+        std::thread::sleep(Duration::from_millis(320));
+    }
+    send_write_verified(&mut t, &cmd_set_adaptive_anc(enabled), RACE_DSP_ANC_GAIN_CTRL, 260, "自适应降噪", "Adaptive ANC", en)?;
+    d.adaptive_anc = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    update_tray_tooltip(&app, &snap, en);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_auto_compensation(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_auto_comp(enabled), RACE_DSP_ANC_AUTO_COMP_SET, 260, "耳道漏音补偿", "Auto Compensation", en)?;
+    d.auto_compensation = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_voice_aware(app: AppHandle, state: State<'_, AppState>, enabled: bool, level: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_voice_aware_state(enabled), RACE_SET_MMI_COMMON_CFG, 220, "VoiceAware 开关", "VoiceAware toggle", en)?;
+    if enabled {
+        send_write_verified(&mut t, &cmd_set_voice_aware_level(level), RACE_SET_MMI_COMMON_CFG, 220, "VoiceAware 强度", "VoiceAware level", en)?;
+    }
+    d.voice_aware_on = enabled;
+    d.voice_aware_level = level.clamp(1, 3);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_eq_preset(app: AppHandle, state: State<'_, AppState>, category_id: i32) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1600);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+
+    if category_id < 0 {
+        send_write_verified(&mut t, &cmd_set_peq_group_idx(0), RACE_MMI_SET_ENUM, 240, "关闭 EQ", "Disable EQ", en)?;
+        d.eq_preset_id = -1;
+        d.eq_gains = [0.0; 10];
+    } else {
+        let gains = preset_gains_for_category(category_id);
+        let slot = d.peq_active_slot.max(1);
+        let _ = t.send_race_and_collect(&cmd_set_peq_group_idx(slot), RACE_MMI_SET_ENUM, 200);
+        let peq_pkt = cmd_set_realtime_peq(&gains);
+        send_write_verified(&mut t, &peq_pkt, RACE_DSP_REALTIME_PEQ, 900, "实时 PEQ 写入", "Real-time PEQ upload", en)?;
+        d.eq_preset_id = category_id;
+        d.eq_gains = gains;
+    }
+
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_custom_eq(app: AppHandle, state: State<'_, AppState>, gains: Vec<f32>) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1600);
+    let en = is_en(&state.lang);
+    let mut arr = [0.0_f32; 10];
+    for (i, v) in gains.iter().take(10).enumerate() {
+        arr[i] = v.clamp(-6.0, 6.0);
+    }
+
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    let slot = d.peq_active_slot.max(1);
+    let _ = t.send_race_and_collect(&cmd_set_peq_group_idx(slot), RACE_MMI_SET_ENUM, 200);
+    let peq_pkt = cmd_set_realtime_peq(&arr);
+    send_write_verified(&mut t, &peq_pkt, RACE_DSP_REALTIME_PEQ, 900, "自定义 10 段 EQ 写入", "Custom 10-band EQ upload", en)?;
+    d.eq_preset_id = 101;
+    d.eq_gains = arr;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_hires_audio(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 5000);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_hires(enabled), RACE_SET_HIRES_AUDIO, 300, "Hi-Res Audio 切换", "Hi-Res Audio toggle", en)?;
+    d.hi_res_audio = enabled;
+    if enabled {
+        d.spatial_3d_on = false;
+        d.low_vol_eq = false;
+        d.personi_fi_on = false;
+        d.lr_balance_on = false;
+    }
+    state.need_full_resync.store(true, Ordering::Relaxed);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_spatial_3d(app: AppHandle, state: State<'_, AppState>, enabled: bool, mode: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_spatial_3d(enabled, mode), RACE_SET_3D_SPATIAL, 260, "Spatial 3D 空间音频", "Spatial 3D audio", en)?;
+    d.spatial_3d_on = enabled;
+    d.spatial_3d_mode = mode.min(2);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_low_vol_eq(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_low_vol_eq(enabled), RACE_SET_LOW_VOL_EQ, 260, "低音量补偿 EQ", "Low-Volume EQ", en)?;
+    d.low_vol_eq = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_personi_fi(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_personi_fi(enabled), RACE_SET_PERSONIFI, 260, "PersoniFi 听力增强", "PersoniFi", en)?;
+    d.personi_fi_on = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_smart_talk(app: AppHandle, state: State<'_, AppState>, enabled: bool, sec: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_smart_talk(enabled, sec), RACE_SET_SMART_TALK, 260, "Smart Talk 智能通话", "Smart Talk", en)?;
+    d.smart_talk_on = enabled;
+    d.smart_talk_sec = sec;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_lr_balance(app: AppHandle, state: State<'_, AppState>, enabled: bool, level: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_lr_balance(enabled, level), RACE_SET_LR_BALANCE, 260, "左右声道平衡", "L/R Balance", en)?;
+    d.lr_balance_on = enabled;
+    d.lr_balance_level = level.min(200);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_auto_power_off(app: AppHandle, state: State<'_, AppState>, enabled: bool, minutes: u16) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_auto_power_off(enabled, minutes), RACE_SET_MMI_COMMON_CFG, 260, "自动关机设置", "Auto Power Off", en)?;
+    d.auto_power_off_on = enabled;
+    d.auto_power_off_min = minutes;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_auto_play_pause(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_auto_play_pause(enabled), RACE_SET_MMI_COMMON_CFG, 260, "佩戴自动播放/暂停", "Auto Play & Pause", en)?;
+    d.auto_play_pause = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_max_vol_limiter(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_max_vol_limiter(enabled), RACE_SET_SAFE_SOUND, 260, "最大音量限制 (85dB)", "Max Volume Limiter", en)?;
+    d.max_vol_limiter = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_smart_audio_video(app: AppHandle, state: State<'_, AppState>, mode: u8) -> Result<DeviceState, String> {
+    // Switching Smart Audio & Video restarts the A2DP/2.4G audio stack for ~3.5-4.5s (just like Hi-Res)
+    pause_polling_for(&state.poll_pause_until, 5500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_smart_audio_video(mode), RACE_SEND_KEY_EVENT, 380, "智能音视频模式", "Smart Audio & Video", en)?;
+    d.smart_audio_video = mode.min(2);
+    state.need_full_resync.store(true, Ordering::Relaxed);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_silent_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    active: bool,
+    delay_min: u16,
+    duration_min: u16,
+    ringtone: bool,
+) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(
+        &mut t,
+        &cmd_set_silent_now(active, delay_min, duration_min, ringtone),
+        RACE_SET_SILENT_NOW,
+        260,
+        "SilentNow 纯静音模式",
+        "SilentNow",
+        en,
+    )?;
+    d.silent_now_on = active;
+    d.silent_now_delay_min = delay_min;
+    d.silent_now_duration_min = duration_min;
+    d.silent_now_ringtone = ringtone;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_chat_optimizer(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_chat_optimizer(enabled), RACE_SET_CHAT_OPTIMIZER, 260, "通话音量均衡", "Sound Level Optimizer", en)?;
+    d.chat_optimizer_on = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_call_listen_eq(app: AppHandle, state: State<'_, AppState>, mode: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let clamped = mode.clamp(4, 7);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_voice_eq_mode(clamped), RACE_SET_MMI_COMMON_CFG, 260, "通话听筒人声设置", "Call Sound Setting", en)?;
+    d.call_listen_eq = clamped;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_call_voice_eq(app: AppHandle, state: State<'_, AppState>, mode: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let clamped = mode.min(3);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_voice_eq_mode(clamped), RACE_SET_MMI_COMMON_CFG, 260, "通话麦克风音色", "Call Voice Setting", en)?;
+    d.call_voice_eq = clamped;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_mic_gain(app: AppHandle, state: State<'_, AppState>, level: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_mic_gain(level), RACE_SET_MIC_GAIN, 260, "麦克风增益", "Mic Gain", en)?;
+    d.mic_gain_level = level.min(10);
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_voice_prompt(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_voice_prompt(enabled), RACE_MMI_SET_ENUM, 260, "语音提示开关", "Voice Prompts", en)?;
+    d.voice_prompt_on = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_voice_prompt_lang(app: AppHandle, state: State<'_, AppState>, idx: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_voice_prompt_lang(idx), RACE_SET_MMI_COMMON_CFG, 260, "提示音语言切换", "Voice Prompt Language", en)?;
+    d.voice_prompt_lang = idx;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_headset_gestures(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    left_anc_action: u8,
+    left_double_talkthru: bool,
+) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1800);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(
+        &mut t,
+        &cmd_set_headset_gestures(left_anc_action, left_double_talkthru),
+        RACE_NVKEY_WRITE_V2,
+        450,
+        "耳罩触控配置写入",
+        "Gesture mapping write",
+        en,
+    )?;
+    let _ = t.send_race_and_collect(&cmd_reload_gesture_nv(), RACE_RELOAD_NVKEY, 240);
+    d.left_single_tap_anc = left_anc_action;
+    d.left_double_tap_talkthru = left_double_talkthru;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_audio_source(app: AppHandle, state: State<'_, AppState>, source: String) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1800);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_audio_source(&source), RACE_SET_AUDIO_SOURCE, 260, "音源切换", "Audio source switch", en)?;
+    d.active_source = source;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn connect_bt_device(app: AppHandle, state: State<'_, AppState>, mac: String) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 2500);
+    let en = is_en(&state.lang);
+    let cmd = cmd_connect_bt_device(&mac).ok_or_else(|| {
+        if en {
+            "Invalid Bluetooth MAC address".to_string()
+        } else {
+            "蓝牙 MAC 地址格式无效".to_string()
+        }
+    })?;
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd, RACE_CONNECT_BT_DEVICE, 320, "连接蓝牙设备", "Connect Bluetooth device", en)?;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_focus_lock_24g(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1200);
+    state.focus_lock_24g.store(enabled, Ordering::Relaxed);
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    d.focus_lock_24g = enabled;
+    if enabled && d.active_source != "dongle" {
+        if let Ok(mut t) = state.transport.lock() {
+            let _ = t.send_race_and_collect(&cmd_set_audio_source("dongle"), RACE_SET_AUDIO_SOURCE, 200);
+            d.active_source = "dongle".to_string();
+        }
+    }
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_color_override(app: AppHandle, state: State<'_, AppState>, color: String) -> Result<DeviceState, String> {
+    let mut mc = state.manual_color.lock().map_err(|e| e.to_string())?;
+    *mc = Some(color.clone());
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    d.color = color;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn pair_bluetooth(state: State<'_, AppState>) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 2000);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_pair_bt(), RACE_SEND_KEY_EVENT, 260, "进入蓝牙配对模式", "Enter Bluetooth pairing", en)?;
+    let d = state.device.lock().map_err(|e| e.to_string())?;
+    Ok(d.clone())
+}
+
+#[tauri::command]
+fn power_off_headset(app: AppHandle, state: State<'_, AppState>) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 3000);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_shutdown_headset(), RACE_SEND_KEY_EVENT, 300, "远程关机", "Remote power off", en)?;
+    d.headset_connected = false;
+    d.battery = None;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    update_tray_tooltip(&app, &snap, en);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn factory_reset_headset(app: AppHandle, state: State<'_, AppState>) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 4000);
+    let en = is_en(&state.lang);
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_factory_reset_headset(), RACE_SEND_KEY_EVENT, 400, "恢复出厂设置", "Factory reset", en)?;
+    d.headset_connected = false;
+    d.battery = None;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    update_tray_tooltip(&app, &snap, en);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn open_main_console(app: AppHandle) {
+    if let Some(f) = app.get_webview_window("flyout") {
+        let _ = f.hide();
+    }
+    if let Some(m) = app.get_webview_window("main") {
+        let _ = m.show();
+        let _ = m.unminimize();
+        let _ = m.set_focus();
+    }
+}
+
+#[tauri::command]
+fn preview_connect_toast(app: AppHandle, state: State<'_, AppState>) {
+    if let Ok(d) = state.device.lock() {
+        show_connect_toast(&app, &d, &state.toast_gen);
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    let _single_instance_mutex = match acquire_single_instance_or_focus_existing() {
+        Some(h) => h,
+        None => return,
+    };
+
+    let transport = Arc::new(Mutex::new(DongleTransport::new()));
+    let device = Arc::new(Mutex::new(DeviceState::default()));
+    let focus_lock_24g = Arc::new(AtomicBool::new(false));
+    let manual_color: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let poll_pause_until = Arc::new(Mutex::new(Instant::now()));
+    let need_full_resync = Arc::new(AtomicBool::new(false));
+    let toast_gen = Arc::new(AtomicU64::new(0));
+    let lang = Arc::new(Mutex::new("zh".to_string()));
+
+    let bg_transport = Arc::clone(&transport);
+    let bg_device = Arc::clone(&device);
+    let bg_focus = Arc::clone(&focus_lock_24g);
+    let bg_color = Arc::clone(&manual_color);
+    let bg_pause = Arc::clone(&poll_pause_until);
+    let bg_resync = Arc::clone(&need_full_resync);
+    let bg_toast_gen = Arc::clone(&toast_gen);
+    let bg_lang = Arc::clone(&lang);
+
+    tauri::Builder::default()
+        .manage(AppState {
+            transport,
+            device,
+            focus_lock_24g,
+            manual_color,
+            poll_pause_until,
+            need_full_resync,
+            toast_gen,
+            lang,
+        })
+        .setup(move |app| {
+            let menu = build_tray_menu(app.handle(), false)?;
+
+            let _tray = TrayIconBuilder::with_id("main-tray")
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("AKG Studio • N9 Hybrid")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => open_main_console(app.clone()),
+                    "flyout" => {
+                        if let Some(f) = app.get_webview_window("flyout") {
+                            let scale = f.scale_factor().unwrap_or(1.0);
+                            position_bottom_right(&f, (360.0 * scale) as i32, (500.0 * scale) as i32, (58.0 * scale) as i32);
+                            let _ = f.show();
+                            let _ = f.set_focus();
+                        }
+                    }
+                    "toast" => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            if let Ok(d) = st.device.lock() {
+                                show_connect_toast(app, &d, &st.toast_gen);
+                            }
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(f) = app.get_webview_window("flyout") {
+                            if f.is_visible().unwrap_or(false) {
+                                let _ = f.hide();
+                            } else {
+                                let scale = f.scale_factor().unwrap_or(1.0);
+                                position_bottom_right(&f, (360.0 * scale) as i32, (500.0 * scale) as i32, (58.0 * scale) as i32);
+                                let _ = f.show();
+                                let _ = f.set_focus();
+                            }
+                        }
+                    }
+                })
+                .build(app)?;
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let mw = main_win.clone();
+                main_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = mw.hide();
+                    }
+                });
+            }
+
+            if let Some(flyout_win) = app.get_webview_window("flyout") {
+                let fw = flyout_win.clone();
+                flyout_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Focused(false) = event {
+                        let _ = fw.hide();
+                    }
+                });
+            }
+
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut was_connected = false;
+                let mut first_run = true;
+                let mut consecutive_misses: u8 = 0;
+                let mut poll_tick: u32 = 0;
+                let mut last_auto_toast: Option<Instant> = None;
+
+                loop {
+                    let paused = bg_pause
+                        .lock()
+                        .map(|until| Instant::now() < *until)
+                        .unwrap_or(false);
+                    if paused && !first_run {
+                        std::thread::sleep(Duration::from_millis(400));
+                        continue;
+                    }
+
+                    let is_initial = first_run;
+                    let snapshot = {
+                        let mut t = bg_transport.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut d = bg_device.lock().unwrap_or_else(|e| e.into_inner());
+                        let mc = bg_color.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        d.focus_lock_24g = bg_focus.load(Ordering::Relaxed);
+
+                        if first_run {
+                            poll_full_state(&mut t, &mut d, &mc);
+                            first_run = false;
+                            consecutive_misses = if d.headset_connected { 0 } else { 3 };
+                        } else if t.ensure_connected() {
+                            d.dongle_present = true;
+                            let got_bat = ping_battery(&mut t, &mut d);
+                            if got_bat {
+                                consecutive_misses = 0;
+                                d.headset_connected = true;
+                                let force_resync = bg_resync.swap(false, Ordering::Relaxed);
+                                if !was_connected || force_resync {
+                                    poll_full_state(&mut t, &mut d, &mc);
+                                } else {
+                                    if let Ok((frames, _, _)) = t.send_race_and_collect(
+                                        &cmd_get_anc_status(),
+                                        RACE_MMI_GET_ENUM,
+                                        150,
+                                    ) {
+                                        for f in &frames {
+                                            apply_frame(&mut d, f);
+                                        }
+                                    }
+                                    if d.anc_mode == "ambient" {
+                                        if let Ok((frames, _, _)) = t.send_race_and_collect(
+                                            &cmd_get_aa_level(),
+                                            RACE_MMI_GET_ENUM,
+                                            150,
+                                        ) {
+                                            for f in &frames {
+                                                apply_frame(&mut d, f);
+                                            }
+                                        }
+                                    }
+                                    // Always poll real-time active audio source (0x0055) every cycle
+                                    let prev_source = d.active_source.clone();
+                                    if let Ok((frames, _, _)) = t.send_race_and_collect(
+                                        &cmd_get_audio_source(),
+                                        RACE_GET_AUDIO_SOURCE,
+                                        180,
+                                    ) {
+                                        for f in &frames {
+                                            apply_frame(&mut d, f);
+                                        }
+                                        if d.focus_lock_24g && d.active_source != "dongle" {
+                                            let _ = t.send_race_and_collect(
+                                                &cmd_set_audio_source("dongle"),
+                                                RACE_SET_AUDIO_SOURCE,
+                                                200,
+                                            );
+                                            d.active_source = "dongle".to_string();
+                                        }
+                                    }
+                                    // Refresh paired/connected BT device list (0x0066) every 3 cycles (~7.5s) or on source change
+                                    poll_tick = poll_tick.wrapping_add(1);
+                                    if poll_tick % 3 == 0 || d.active_source != prev_source {
+                                        if let Ok((frames, _, _)) = t.send_race_and_collect(
+                                            &cmd_get_paired_bt_list(),
+                                            RACE_GET_PAIRED_BT_LIST,
+                                            320,
+                                        ) {
+                                            for f in &frames {
+                                                apply_frame(&mut d, f);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Hysteresis: require 3 consecutive missed pings (~7.5s) before declaring offline,
+                                // eliminating transient RF/USB hiccups that previously caused repeated connect toasts.
+                                consecutive_misses = consecutive_misses.saturating_add(1);
+                                if consecutive_misses >= 3 || !d.headset_connected {
+                                    d.headset_connected = false;
+                                    d.battery = None;
+                                }
+                            }
+                        } else {
+                            // USB Dongle physically unplugged -> offline immediately
+                            consecutive_misses = 3;
+                            d.dongle_present = false;
+                            d.headset_connected = false;
+                            d.battery = None;
+                        }
+                        d.clone()
+                    };
+
+                    update_tray_tooltip(&handle, &snapshot, is_en(&bg_lang));
+                    let _ = handle.emit("akg://state", snapshot.clone());
+
+                    // Show connection popup ONLY on a genuine offline -> online transition
+                    // (never spam on initial launch when main console is already open, and enforce 30s cooldown).
+                    if snapshot.headset_connected && !was_connected && !is_initial {
+                        let cooldown_ok = last_auto_toast
+                            .map(|prev| prev.elapsed() >= Duration::from_secs(30))
+                            .unwrap_or(true);
+                        if cooldown_ok {
+                            last_auto_toast = Some(Instant::now());
+                            show_connect_toast(&handle, &snapshot, &bg_toast_gen);
+                        }
+                    }
+                    was_connected = snapshot.headset_connected;
+
+                    std::thread::sleep(Duration::from_millis(2500));
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_device_state,
+            set_language,
+            set_anc_mode,
+            set_anc_level,
+            set_adaptive_anc,
+            set_auto_compensation,
+            set_voice_aware,
+            set_eq_preset,
+            set_custom_eq,
+            set_hires_audio,
+            set_spatial_3d,
+            set_low_vol_eq,
+            set_personi_fi,
+            set_smart_talk,
+            set_lr_balance,
+            set_auto_power_off,
+            set_auto_play_pause,
+            set_max_vol_limiter,
+            set_smart_audio_video,
+            set_silent_now,
+            set_chat_optimizer,
+            set_call_listen_eq,
+            set_call_voice_eq,
+            set_mic_gain,
+            set_voice_prompt,
+            set_voice_prompt_lang,
+            set_headset_gestures,
+            set_audio_source,
+            connect_bt_device,
+            set_focus_lock_24g,
+            set_color_override,
+            pair_bluetooth,
+            power_off_headset,
+            factory_reset_headset,
+            open_main_console,
+            preview_connect_toast,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AKG Studio");
+}
