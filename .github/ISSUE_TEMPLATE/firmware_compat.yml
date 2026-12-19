@@ -1,0 +1,46 @@
+name: "Firmware Compatibility & Feature Request / 固件兼容打卡与建议"
+description: "Share test results on your AKG N9 firmware/region, or suggest a new feature / 汇报您的固件兼容情况或提出功能建议"
+title: "[Compat/Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help other **AKG N9 Hybrid** owners! Share whether AKG Studio works on your firmware & regional unit, or suggest improvements.
+        欢迎各位 **AKG N9 Hybrid** 机主汇报您的固件/版本兼容情况，或提出想要的新功能！
+
+  - type: dropdown
+    id: report_type
+    attributes:
+      label: "Type / 类型"
+      options:
+        - "Firmware Compatibility Report (固件兼容性打卡)"
+        - "Feature Request / UX Improvement (功能建议 / 体验优化)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware_info
+    attributes:
+      label: "Headset FW, Dongle FW & Region / 耳机固件、接收器版本与地区"
+      placeholder: "e.g. Headset v3.9.0 / Dongle 0.3.4 / CN unit / Windows 11"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: tested_modes
+    attributes:
+      label: "Tested Modes (if compatibility report) / 已测试的连接方式"
+      options:
+        - label: "2.4GHz USB-C Dongle works (2.4G 接收器正常)"
+        - label: "Windows Bluetooth RFCOMM works (Windows 蓝牙直连正常)"
+        - label: "Auto Color Detection over Bluetooth works (蓝牙自动识别配色正常)"
+        - label: "Live Battery % Tray Icon works (任务栏动态电量图标正常)"
+
+  - type: textarea
+    id: details
+    attributes:
+      label: "Details / 详细说明或功能建议"
+      placeholder: "Share what worked, any quirks you noticed, or describe the feature you'd like to see."
+    validations:
+      required: true

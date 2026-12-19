@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "Q&A & Community Discussions / 试用交流与答疑"
+    url: https://github.com/SanaMinaTZT/akg-studio/discussions
+    about: "Ask questions, share setups, or discuss ideas in GitHub Discussions / 提问、晒单或自由讨论请前往 Discussions"

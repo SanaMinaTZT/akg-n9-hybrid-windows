@@ -1,0 +1,75 @@
+name: "Bug Report / 问题反馈"
+description: "Report a bug, connection issue, or control that doesn't take effect / 反馈软件 Bug、连接异常或功能不生效"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing **AKG Studio**! Please fill in the fields below so we can reproduce and fix your issue quickly.
+        感谢试用 **AKG Studio**！请尽量填写以下硬件与环境信息，方便快速定位与修复。
+
+  - type: dropdown
+    id: connection_mode
+    attributes:
+      label: "Connection Mode / 连接方式"
+      options:
+        - "2.4GHz USB-C Dongle (接收器直连)"
+        - "Windows Native Bluetooth RFCOMM (Windows 蓝牙直连)"
+        - "Both 2.4GHz & Bluetooth (两者均连接/切换异常)"
+        - "Cannot connect at all (完全无法连接)"
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: "AKG Studio Version / 软件版本"
+      placeholder: "e.g. v0.2.0-beta (Setup or Portable)"
+    validations:
+      required: true
+
+  - type: input
+    id: headset_fw
+    attributes:
+      label: "Headset Firmware & Region / 耳机固件版本与购买地区"
+      description: "Shown under the battery ring in AKG Studio (or in the official AKG mobile app)."
+      placeholder: "e.g. v3.9.0 (Global / AU / CN / US / EU)"
+    validations:
+      required: true
+
+  - type: input
+    id: dongle_fw
+    attributes:
+      label: "2.4GHz Dongle Firmware (if applicable) / 接收器版本（如使用 2.4G）"
+      placeholder: "e.g. 0.3.4 or N/A (Bluetooth only)"
+    validations:
+      required: false
+
+  - type: input
+    id: os_version
+    attributes:
+      label: "Windows Version / 系统版本"
+      placeholder: "e.g. Windows 11 24H2 x64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "What happened & steps to reproduce / 问题描述与复现步骤"
+      description: "Please describe what you clicked, what you expected, and any error banner or toast shown."
+      placeholder: |
+        1. Connected via ...
+        2. Clicked ...
+        3. Expected ... but saw ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: "Screenshots or additional notes (optional) / 截图或补充说明（可选）"
+      description: "Drag and drop screenshots here. Please blur any personal device names if needed."
+    validations:
+      required: false

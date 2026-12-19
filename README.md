@@ -54,10 +54,14 @@
 
 ---
 
-## Tested Hardware & Beta Notice / 实机验证与 Beta 说明
+## Tested Hardware, Beta Notice & Feedback / 实机验证与试用反馈
 
 - **Verified on**: AKG N9 Hybrid (Global/AU unit) · Headset FW **`v3.9.0`** · 2.4GHz Dongle FW **`0.3.4`** · Windows 11 x64 — **both 2.4GHz USB-C HID and native Windows Bluetooth RFCOMM** tested live end-to-end (read + write + readback).
-- Because hardware verification has currently been performed on one unit & firmware combination, **`v0.2.0-beta`** is published as a **Pre-release**. Issues and firmware compatibility reports from other AKG N9 Hybrid owners are very welcome!
+- Because hardware verification has currently been performed on one unit & firmware combination, **`v0.2.0-beta`** is published as a **Pre-release**.
+- **Feedback Channels / 试用反馈渠道**:
+  - **Report a Bug / 问题反馈**: [Open a Bug Report](https://github.com/SanaMinaTZT/akg-studio/issues/new?template=bug_report.yml)
+  - **Firmware Compatibility & Feature Ideas / 固件兼容打卡与建议**: [Submit Compatibility / Feature Report](https://github.com/SanaMinaTZT/akg-studio/issues/new?template=firmware_compat.yml)
+  - **General Q&A & Discussion / 自由交流与答疑**: [GitHub Discussions](https://github.com/SanaMinaTZT/akg-studio/discussions)
 - **Windows SmartScreen Note**: Release binaries are unsigned (standard for independent open-source projects), so Windows SmartScreen may show an "Unknown publisher" warning on first run. All official Release artifacts are built transparently from this repository's source code via **GitHub Actions** (with `SHA256SUMS.txt` included), or you can build locally from source below.
 
 ---
