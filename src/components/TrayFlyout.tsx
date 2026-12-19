@@ -59,7 +59,7 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
               <Radio size={11} className="amber-text" />
               <span>
                 {state.headsetConnected
-                  ? `2.4GHz • ${state.battery ?? '--'}%`
+                  ? `${state.connectionMode === 'bluetooth' ? 'BT' : '2.4GHz'} • ${state.battery ?? '--'}%`
                   : t.flyoutWaiting}
               </span>
               <span className={`mini-dot ${state.headsetConnected ? 'on' : ''}`} />

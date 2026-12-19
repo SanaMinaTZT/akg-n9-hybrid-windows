@@ -1447,3 +1447,18 @@ input:checked + .switch-ui::after {
   color: var(--text-muted);
   margin-top: 2px;
 }
+
+.status-pill.bt-online {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.12);
+  color: #bae6fd;
+}
+
+.status-pill.bt-online .dot {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.8);
+}
+
+.cyan-text {
+  color: var(--cyan);
+}

@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bt_transport;
 mod hid_transport;
 mod protocol;
+mod tray_icon;
 
+use bt_transport::BluetoothTransport;
 use hid_transport::DongleTransport;
 use protocol::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,14 +15,185 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveLink {
+    None,
+    Dongle,
+    Bluetooth,
+}
+
+/// Unified dual-mode transport: automatically prefers 2.4GHz USB-C Dongle HID when linked,
+/// and seamlessly falls back to native Windows Bluetooth RFCOMM (`Airoha_APP`) when using Bluetooth.
+struct AkgTransport {
+    dongle: DongleTransport,
+    bt: BluetoothTransport,
+    active: ActiveLink,
+}
+
+impl AkgTransport {
+    fn new() -> Self {
+        Self {
+            dongle: DongleTransport::new(),
+            bt: BluetoothTransport::new(),
+            active: ActiveLink::None,
+        }
+    }
+
+    fn drain_buffer(&mut self) {
+        match self.active {
+            ActiveLink::Dongle => self.dongle.drain_buffer(),
+            ActiveLink::Bluetooth => self.bt.drain_buffer(),
+            ActiveLink::None => {}
+        }
+    }
+
+    fn send_race_and_collect(
+        &mut self,
+        race_cmd: &[u8],
+        target_race_id: u16,
+        timeout_ms: u64,
+    ) -> Result<(Vec<RaceFrame>, Vec<u8>, u32), String> {
+        match self.active {
+            ActiveLink::Dongle => {
+                self.dongle
+                    .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+            }
+            ActiveLink::Bluetooth => {
+                self.bt
+                    .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+            }
+            ActiveLink::None => {
+                if self.dongle.ensure_connected() {
+                    self.active = ActiveLink::Dongle;
+                    self.dongle
+                        .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+                } else if self.bt.ensure_connected(false) {
+                    self.active = ActiveLink::Bluetooth;
+                    self.bt
+                        .send_race_and_collect(race_cmd, target_race_id, timeout_ms)
+                } else {
+                    Err("NO_LINK_CONNECTED".to_string())
+                }
+            }
+        }
+    }
+
+    fn ping_dongle(&mut self, state: &mut DeviceState) -> bool {
+        for attempt in 0..2 {
+            if let Ok((frames, _, lat)) =
+                self.dongle
+                    .send_race_and_collect(&cmd_get_battery(), RACE_TWS_GET_BATTERY, 280)
+            {
+                let mut got = false;
+                for f in &frames {
+                    if f.race_id == RACE_TWS_GET_BATTERY && f.frame_type == RACE_INDICATION {
+                        got = true;
+                    }
+                    apply_frame(state, f);
+                }
+                if got {
+                    state.latency_ms = lat.max(1);
+                    return true;
+                }
+            }
+            if attempt == 0 {
+                std::thread::sleep(Duration::from_millis(55));
+            }
+        }
+        false
+    }
+
+    fn ping_bluetooth(&mut self, state: &mut DeviceState) -> bool {
+        for attempt in 0..2 {
+            if let Ok((frames, _, lat)) =
+                self.bt
+                    .send_race_and_collect(&cmd_get_battery(), RACE_TWS_GET_BATTERY, 400)
+            {
+                let mut got = false;
+                for f in &frames {
+                    if f.race_id == RACE_TWS_GET_BATTERY && f.frame_type == RACE_INDICATION {
+                        got = true;
+                    }
+                    apply_frame(state, f);
+                }
+                if got {
+                    state.latency_ms = lat.max(1);
+                    return true;
+                }
+            }
+            if attempt == 0 {
+                std::thread::sleep(Duration::from_millis(70));
+            }
+        }
+        false
+    }
+
+    /// Probes 2.4GHz Dongle first; if unavailable or headset isn't linked to dongle,
+    /// seamlessly connects via native Windows Bluetooth RFCOMM (`Airoha_APP`).
+    fn probe_and_heartbeat(&mut self, state: &mut DeviceState) -> bool {
+        let dongle_ok = self.dongle.ensure_connected();
+        state.dongle_present = dongle_ok;
+        if let Some(ver) = &self.dongle.firmware_ver {
+            state.firmware_dongle = ver.clone();
+        } else {
+            state.firmware_dongle = "--".to_string();
+        }
+
+        // 1. Prefer 2.4GHz Dongle when present & headset responds
+        if dongle_ok && self.ping_dongle(state) {
+            if self.bt.is_open() {
+                self.bt.disconnect();
+            }
+            self.active = ActiveLink::Dongle;
+            state.connection_mode = "dongle".to_string();
+            if let Some(sku) = &self.dongle.sku {
+                state.sku = sku.clone();
+            }
+            return true;
+        }
+
+        // 2. Fallback / direct mode: Windows Bluetooth RFCOMM SPP
+        if self.bt.is_open() && !self.bt.is_device_still_connected() {
+            self.bt.disconnect();
+        }
+        if self.bt.ensure_connected(false) && self.ping_bluetooth(state) {
+            self.active = ActiveLink::Bluetooth;
+            state.connection_mode = "bluetooth".to_string();
+            if let Some(mac) = &self.bt.device_mac {
+                state.sku = format!("BT SPP ({mac})");
+            } else {
+                state.sku = "BT SPP".to_string();
+            }
+            return true;
+        }
+
+        if self.bt.is_open() {
+            self.bt.disconnect();
+        }
+        self.active = ActiveLink::None;
+        state.connection_mode = "none".to_string();
+        if let Some(sku) = &self.dongle.sku {
+            if dongle_ok {
+                state.sku = sku.clone();
+            } else {
+                state.sku = "--".to_string();
+            }
+        } else {
+            state.sku = "--".to_string();
+        }
+        false
+    }
+}
+
 struct AppState {
-    transport: Arc<Mutex<DongleTransport>>,
+    transport: Arc<Mutex<AkgTransport>>,
     device: Arc<Mutex<DeviceState>>,
     focus_lock_24g: Arc<AtomicBool>,
     manual_color: Arc<Mutex<Option<String>>>,
     poll_pause_until: Arc<Mutex<Instant>>,
     need_full_resync: Arc<AtomicBool>,
     toast_gen: Arc<AtomicU64>,
+    last_tray_icon_key: Arc<Mutex<(Option<u8>, String)>>,
     lang: Arc<Mutex<String>>, // "zh" | "en"
 }
 
@@ -56,40 +230,27 @@ fn acquire_single_instance_or_focus_existing() -> Option<windows_sys::Win32::Fou
     Some(h)
 }
 
-/// Reliable battery + link heartbeat ping with 1 immediate retry on transient USB/RF jitter.
-fn ping_battery(transport: &mut DongleTransport, state: &mut DeviceState) -> bool {
-    for attempt in 0..2 {
-        if let Ok((frames, _, lat)) =
-            transport.send_race_and_collect(&cmd_get_battery(), RACE_TWS_GET_BATTERY, 300)
-        {
-            let mut got = false;
-            for f in &frames {
-                if f.race_id == RACE_TWS_GET_BATTERY && f.frame_type == RACE_INDICATION {
-                    got = true;
-                }
-                apply_frame(state, f);
-            }
-            if got {
-                state.latency_ms = lat.max(1);
-                return true;
-            }
-        }
-        if attempt == 0 {
-            std::thread::sleep(Duration::from_millis(60));
-        }
-    }
-    false
-}
-
 fn is_en(lang: &Arc<Mutex<String>>) -> bool {
     lang.lock().map(|l| l.as_str() == "en").unwrap_or(false)
 }
 
 fn localize_transport_err(code: &str, en: bool) -> String {
     match code {
+        "NO_LINK_CONNECTED" => {
+            if en { "AKG N9 is not connected via 2.4GHz Dongle or Windows Bluetooth".to_string() }
+            else { "未检测到 AKG N9 连接（请插入 2.4GHz 接收器或通过 Windows 蓝牙连接耳机）".to_string() }
+        }
         "DONGLE_NOT_CONNECTED" => {
             if en { "AKG N9 2.4GHz USB-C Dongle is not connected".to_string() }
             else { "AKG N9 2.4GHz USB-C 接收器未连接".to_string() }
+        }
+        "BT_NOT_CONNECTED" => {
+            if en { "AKG N9 Bluetooth RFCOMM link is not connected".to_string() }
+            else { "AKG N9 蓝牙直连通道未连接".to_string() }
+        }
+        "BT_WRITE_FAILED" | "BT_READ_FAILED" => {
+            if en { "Bluetooth RFCOMM link interrupted — check headset connection".to_string() }
+            else { "蓝牙直连通道中断，请确认耳机仍与电脑蓝牙保持连接".to_string() }
         }
         "HID_WRITE_FAILED" => {
             if en { "USB HID write failed — dongle may have been unplugged".to_string() }
@@ -108,7 +269,7 @@ fn localize_transport_err(code: &str, en: bool) -> String {
 }
 
 fn send_write_verified(
-    t: &mut DongleTransport,
+    t: &mut AkgTransport,
     cmd: &[u8],
     race_id: u16,
     timeout_ms: u64,
@@ -130,6 +291,13 @@ fn send_write_verified(
             };
             if let Some(status) = status_opt {
                 if status != 0 {
+                    if race_id == RACE_DSP_ANC_CTRL && status == 1 {
+                        return Err(if en {
+                            format!("{label} rejected (0x01) — headset wear sensor detects off-head; please put on the headphones")
+                        } else {
+                            format!("{label}被耳机拒绝 (0x01) — 佩戴传感器检测到未佩戴耳机，请先戴上耳机再切换降噪/环境音")
+                        });
+                    }
                     return Err(if en {
                         format!("{label} rejected by headset (status=0x{status:02X})")
                     } else {
@@ -146,7 +314,7 @@ fn send_write_verified(
     Err(if en {
         format!("{label}: no response from headset — ensure it is powered on")
     } else {
-        format!("{label}无硬件响应，请确认耳机已开机并连接 2.4GHz")
+        format!("{label}无硬件响应，请确认耳机已开机并连接 2.4GHz 或蓝牙")
     })
 }
 
@@ -160,43 +328,27 @@ fn pause_polling_for(pause_until: &Arc<Mutex<Instant>>, ms: u64) {
 }
 
 fn poll_full_state(
-    transport: &mut DongleTransport,
+    transport: &mut AkgTransport,
     state: &mut DeviceState,
     manual_color: &Option<String>,
 ) {
-    let present = transport.ensure_connected();
-    state.dongle_present = present;
-    if let Some(ver) = &transport.firmware_ver {
-        state.firmware_dongle = ver.clone();
-    } else {
-        state.firmware_dongle = "--".to_string();
-    }
-    if let Some(sku) = &transport.sku {
-        state.sku = sku.clone();
-    } else {
-        state.sku = "--".to_string();
-    }
-    if !present {
-        state.headset_connected = false;
+    let linked = transport.probe_and_heartbeat(state);
+    state.headset_connected = linked;
+    if !linked {
         state.battery = None;
-        state.firmware_headset = "--".to_string();
+        if !state.dongle_present {
+            state.firmware_headset = "--".to_string();
+        }
         return;
     }
 
     transport.drain_buffer();
 
-    let got_battery = ping_battery(transport, state);
-    state.headset_connected = got_battery;
-    if !got_battery {
-        state.battery = None;
-        return;
-    }
-
     let prev_fw = state.firmware_headset.clone();
 
     // Query Headset FW first so we only reset capability flags when a different FW/unit connects
     if let Ok((frames, _, _)) =
-        transport.send_race_and_collect(&cmd_get_headset_fw(), RACE_FOTA_GET_VERSION, 320)
+        transport.send_race_and_collect(&cmd_get_headset_fw(), RACE_FOTA_GET_VERSION, 360)
     {
         for f in &frames {
             apply_frame(state, f);
@@ -221,33 +373,32 @@ fn poll_full_state(
     }
 
     let queries: Vec<(Vec<u8>, u16, u64)> = vec![
-        (cmd_get_color_index(), RACE_GET_COLOR_INDEX, 120),
-        (cmd_get_anc_status(), RACE_MMI_GET_ENUM, 200),
-        (cmd_get_aa_level(), RACE_MMI_GET_ENUM, 200),
-        (cmd_get_adaptive_anc(), RACE_DSP_ANC_GAIN_CTRL, 200),
-        (cmd_get_auto_comp(), RACE_DSP_FULL_ADAPTIVE_ANC, 200),
-        (cmd_get_peq_index(), RACE_MMI_GET_ENUM, 200),
-        (cmd_get_hires(), RACE_GET_HIRES_AUDIO, 200),
-        (cmd_get_spatial_3d(), RACE_GET_3D_SPATIAL, 200),
-        (cmd_get_low_vol_eq(), RACE_GET_LOW_VOL_EQ, 200),
-        (cmd_get_personi_fi(), RACE_GET_PERSONIFI, 200),
-        (cmd_get_smart_talk(), RACE_GET_SMART_TALK, 200),
-        (cmd_get_lr_balance(), RACE_GET_LR_BALANCE, 200),
-        (cmd_get_voice_aware_state(), RACE_GET_MMI_COMMON_CFG, 200),
-        (cmd_get_voice_aware_level(), RACE_GET_MMI_COMMON_CFG, 200),
-        (cmd_get_auto_power_off(), RACE_GET_MMI_COMMON_CFG, 200),
-        (cmd_get_auto_play_pause(), RACE_GET_MMI_COMMON_CFG, 200),
-        (cmd_get_max_vol_limiter(), RACE_GET_SAFE_SOUND, 200),
-        (cmd_get_smart_audio_video(), RACE_SEND_KEY_EVENT, 240),
-        (cmd_get_silent_now(), RACE_GET_SILENT_NOW, 200),
-        (cmd_get_chat_optimizer(), RACE_GET_CHAT_OPTIMIZER, 200),
-        (cmd_get_voice_eq_mode(), RACE_GET_MMI_COMMON_CFG, 200),
-        (cmd_get_mic_gain(), RACE_GET_MIC_GAIN, 200),
-        (cmd_get_voice_prompt(), RACE_MMI_GET_ENUM, 200),
-        (cmd_get_voice_prompt_lang(), RACE_GET_MMI_COMMON_CFG, 200),
-        (cmd_get_headset_gestures(), RACE_NVKEY_READ_V2, 240),
-        (cmd_get_audio_source(), RACE_GET_AUDIO_SOURCE, 220),
-        (cmd_get_paired_bt_list(), RACE_GET_PAIRED_BT_LIST, 360),
+        (cmd_get_color_index(), RACE_GET_COLOR_INDEX, 180),
+        (cmd_get_anc_status(), RACE_MMI_GET_ENUM, 220),
+        (cmd_get_aa_level(), RACE_MMI_GET_ENUM, 220),
+        (cmd_get_adaptive_anc(), RACE_DSP_ANC_GAIN_CTRL, 220),
+        (cmd_get_auto_comp(), RACE_DSP_FULL_ADAPTIVE_ANC, 220),
+        (cmd_get_peq_index(), RACE_MMI_GET_ENUM, 220),
+        (cmd_get_hires(), RACE_GET_HIRES_AUDIO, 220),
+        (cmd_get_spatial_3d(), RACE_GET_3D_SPATIAL, 220),
+        (cmd_get_low_vol_eq(), RACE_GET_LOW_VOL_EQ, 220),
+        (cmd_get_personi_fi(), RACE_GET_PERSONIFI, 220),
+        (cmd_get_smart_talk(), RACE_GET_SMART_TALK, 220),
+        (cmd_get_lr_balance(), RACE_GET_LR_BALANCE, 220),
+        (cmd_get_voice_aware_state(), RACE_GET_MMI_COMMON_CFG, 220),
+        (cmd_get_voice_aware_level(), RACE_GET_MMI_COMMON_CFG, 220),
+        (cmd_get_auto_power_off(), RACE_GET_MMI_COMMON_CFG, 220),
+        (cmd_get_auto_play_pause(), RACE_GET_MMI_COMMON_CFG, 220),
+        (cmd_get_max_vol_limiter(), RACE_GET_SAFE_SOUND, 220),
+        (cmd_get_smart_audio_video(), RACE_SEND_KEY_EVENT, 260),
+        (cmd_get_silent_now(), RACE_GET_SILENT_NOW, 220),
+        (cmd_get_audio_limiter(), RACE_GET_AUDIO_LIMITER, 220),
+        (cmd_get_voice_eq_mode(), RACE_GET_MMI_COMMON_CFG, 220),
+        (cmd_get_voice_prompt(), RACE_MMI_GET_ENUM, 220),
+        (cmd_get_voice_prompt_lang(), RACE_GET_MMI_COMMON_CFG, 220),
+        (cmd_get_headset_gestures(), RACE_NVKEY_READ_V2, 260),
+        (cmd_get_audio_source(), RACE_GET_AUDIO_SOURCE, 240),
+        (cmd_get_paired_bt_list(), RACE_GET_PAIRED_BT_LIST, 400),
     ];
 
     for (cmd, id, timeout) in queries {
@@ -342,8 +493,13 @@ fn build_tray_menu(app: &AppHandle, en: bool) -> tauri::Result<Menu<tauri::Wry>>
 fn update_tray_tooltip(app: &AppHandle, state: &DeviceState, en: bool) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         let tip = if state.headset_connected {
+            let link = if state.connection_mode == "bluetooth" {
+                if en { "BT SPP" } else { "蓝牙" }
+            } else {
+                "2.4GHz"
+            };
             format!(
-                "AKG N9 Hybrid • {}% • {}",
+                "AKG N9 Hybrid ({link}) • {}% • {}",
                 state.battery.unwrap_or(0),
                 state.anc_mode.to_uppercase()
             )
@@ -354,11 +510,38 @@ fn update_tray_tooltip(app: &AppHandle, state: &DeviceState, en: bool) {
                 "AKG N9 Hybrid • 接收器待命 (耳机未开机)".to_string()
             }
         } else if en {
-            "AKG Studio • 2.4GHz Dongle Not Found".to_string()
+            "AKG Studio • Connect 2.4GHz Dongle or Bluetooth".to_string()
         } else {
-            "AKG Studio • 未检测到 2.4GHz 接收器".to_string()
+            "AKG Studio • 未连接 (插 2.4GHz 接收器或连蓝牙)".to_string()
         };
         let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+fn update_tray_battery_icon(
+    app: &AppHandle,
+    state: &DeviceState,
+    cache: &Arc<Mutex<(Option<u8>, String)>>,
+) {
+    let next_key = (
+        if state.headset_connected {
+            state.battery
+        } else {
+            None
+        },
+        state.connection_mode.clone(),
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == next_key {
+        return;
+    }
+    *guard = next_key.clone();
+    drop(guard);
+
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let rgba = tray_icon::render_battery_tray_rgba(next_key.0, &next_key.1);
+        let img = tauri::image::Image::new_owned(rgba, 32, 32);
+        let _ = tray.set_icon(Some(img));
     }
 }
 
@@ -384,6 +567,7 @@ fn get_device_state(
     let snap = d.clone();
     let _ = app.emit("akg://state", snap.clone());
     update_tray_tooltip(&app, &snap, en);
+    update_tray_battery_icon(&app, &snap, &state.last_tray_icon_key);
     Ok(snap)
 }
 
@@ -581,11 +765,12 @@ fn set_hires_audio(app: AppHandle, state: State<'_, AppState>, enabled: bool) ->
 fn set_spatial_3d(app: AppHandle, state: State<'_, AppState>, enabled: bool, mode: u8) -> Result<DeviceState, String> {
     pause_polling_for(&state.poll_pause_until, 1500);
     let en = is_en(&state.lang);
+    let clamped = mode.clamp(1, 3);
     let mut t = state.transport.lock().map_err(|e| e.to_string())?;
     let mut d = state.device.lock().map_err(|e| e.to_string())?;
-    send_write_verified(&mut t, &cmd_set_spatial_3d(enabled, mode), RACE_SET_3D_SPATIAL, 260, "Spatial 3D 空间音频", "Spatial 3D audio", en)?;
+    send_write_verified(&mut t, &cmd_set_spatial_3d(enabled, clamped), RACE_SET_3D_SPATIAL, 260, "Spatial 3D 空间音频", "Spatial 3D audio", en)?;
     d.spatial_3d_on = enabled;
-    d.spatial_3d_mode = mode.min(2);
+    d.spatial_3d_mode = clamped;
     let snap = d.clone();
     let _ = app.emit("akg://state", snap.clone());
     Ok(snap)
@@ -635,11 +820,12 @@ fn set_smart_talk(app: AppHandle, state: State<'_, AppState>, enabled: bool, sec
 fn set_lr_balance(app: AppHandle, state: State<'_, AppState>, enabled: bool, level: u8) -> Result<DeviceState, String> {
     pause_polling_for(&state.poll_pause_until, 1500);
     let en = is_en(&state.lang);
+    let clamped = level.clamp(84, 116);
     let mut t = state.transport.lock().map_err(|e| e.to_string())?;
     let mut d = state.device.lock().map_err(|e| e.to_string())?;
-    send_write_verified(&mut t, &cmd_set_lr_balance(enabled, level), RACE_SET_LR_BALANCE, 260, "左右声道平衡", "L/R Balance", en)?;
+    send_write_verified(&mut t, &cmd_set_lr_balance(enabled, clamped), RACE_SET_LR_BALANCE, 260, "左右声道平衡", "L/R Balance", en)?;
     d.lr_balance_on = enabled;
-    d.lr_balance_level = level.min(200);
+    d.lr_balance_level = clamped;
     let snap = d.clone();
     let _ = app.emit("akg://state", snap.clone());
     Ok(snap)
@@ -737,8 +923,23 @@ fn set_chat_optimizer(app: AppHandle, state: State<'_, AppState>, enabled: bool)
     let en = is_en(&state.lang);
     let mut t = state.transport.lock().map_err(|e| e.to_string())?;
     let mut d = state.device.lock().map_err(|e| e.to_string())?;
-    send_write_verified(&mut t, &cmd_set_chat_optimizer(enabled), RACE_SET_CHAT_OPTIMIZER, 260, "通话音量均衡", "Sound Level Optimizer", en)?;
+    // Official SoundLevelOptimizerCard uses AudioLimiter (0x0050 / 0x0051)
+    send_write_verified(&mut t, &cmd_set_audio_limiter(enabled), RACE_SET_AUDIO_LIMITER, 260, "通话音量自动均衡", "Sound Level Optimizer", en)?;
     d.chat_optimizer_on = enabled;
+    let snap = d.clone();
+    let _ = app.emit("akg://state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_call_audio_profile(app: AppHandle, state: State<'_, AppState>, profile: u8) -> Result<DeviceState, String> {
+    pause_polling_for(&state.poll_pause_until, 1500);
+    let en = is_en(&state.lang);
+    let mode = if profile == 9 { 9 } else { 8 };
+    let mut t = state.transport.lock().map_err(|e| e.to_string())?;
+    let mut d = state.device.lock().map_err(|e| e.to_string())?;
+    send_write_verified(&mut t, &cmd_set_voice_eq_mode(mode), RACE_SET_MMI_COMMON_CFG, 260, "音频场景模式", "Audio Profile", en)?;
+    d.call_audio_profile = mode;
     let snap = d.clone();
     let _ = app.emit("akg://state", snap.clone());
     Ok(snap)
@@ -921,6 +1122,7 @@ fn power_off_headset(app: AppHandle, state: State<'_, AppState>) -> Result<Devic
     let snap = d.clone();
     let _ = app.emit("akg://state", snap.clone());
     update_tray_tooltip(&app, &snap, en);
+    update_tray_battery_icon(&app, &snap, &state.last_tray_icon_key);
     Ok(snap)
 }
 
@@ -936,6 +1138,7 @@ fn factory_reset_headset(app: AppHandle, state: State<'_, AppState>) -> Result<D
     let snap = d.clone();
     let _ = app.emit("akg://state", snap.clone());
     update_tray_tooltip(&app, &snap, en);
+    update_tray_battery_icon(&app, &snap, &state.last_tray_icon_key);
     Ok(snap)
 }
 
@@ -965,13 +1168,15 @@ fn main() {
         None => return,
     };
 
-    let transport = Arc::new(Mutex::new(DongleTransport::new()));
+    let transport = Arc::new(Mutex::new(AkgTransport::new()));
     let device = Arc::new(Mutex::new(DeviceState::default()));
     let focus_lock_24g = Arc::new(AtomicBool::new(false));
     let manual_color: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let poll_pause_until = Arc::new(Mutex::new(Instant::now()));
     let need_full_resync = Arc::new(AtomicBool::new(false));
     let toast_gen = Arc::new(AtomicU64::new(0));
+    let last_tray_icon_key: Arc<Mutex<(Option<u8>, String)>> =
+        Arc::new(Mutex::new((None, String::new())));
     let lang = Arc::new(Mutex::new("zh".to_string()));
 
     let bg_transport = Arc::clone(&transport);
@@ -981,6 +1186,7 @@ fn main() {
     let bg_pause = Arc::clone(&poll_pause_until);
     let bg_resync = Arc::clone(&need_full_resync);
     let bg_toast_gen = Arc::clone(&toast_gen);
+    let bg_tray_cache = Arc::clone(&last_tray_icon_key);
     let bg_lang = Arc::clone(&lang);
 
     tauri::Builder::default()
@@ -992,6 +1198,7 @@ fn main() {
             poll_pause_until,
             need_full_resync,
             toast_gen,
+            last_tray_icon_key,
             lang,
         })
         .setup(move |app| {
@@ -1092,20 +1299,20 @@ fn main() {
                             poll_full_state(&mut t, &mut d, &mc);
                             first_run = false;
                             consecutive_misses = if d.headset_connected { 0 } else { 3 };
-                        } else if t.ensure_connected() {
-                            d.dongle_present = true;
-                            let got_bat = ping_battery(&mut t, &mut d);
-                            if got_bat {
+                        } else {
+                            let prev_mode = d.connection_mode.clone();
+                            let linked = t.probe_and_heartbeat(&mut d);
+                            if linked {
                                 consecutive_misses = 0;
                                 d.headset_connected = true;
                                 let force_resync = bg_resync.swap(false, Ordering::Relaxed);
-                                if !was_connected || force_resync {
+                                if !was_connected || force_resync || d.connection_mode != prev_mode {
                                     poll_full_state(&mut t, &mut d, &mc);
                                 } else {
                                     if let Ok((frames, _, _)) = t.send_race_and_collect(
                                         &cmd_get_anc_status(),
                                         RACE_MMI_GET_ENUM,
-                                        150,
+                                        180,
                                     ) {
                                         for f in &frames {
                                             apply_frame(&mut d, f);
@@ -1115,7 +1322,7 @@ fn main() {
                                         if let Ok((frames, _, _)) = t.send_race_and_collect(
                                             &cmd_get_aa_level(),
                                             RACE_MMI_GET_ENUM,
-                                            150,
+                                            180,
                                         ) {
                                             for f in &frames {
                                                 apply_frame(&mut d, f);
@@ -1127,16 +1334,19 @@ fn main() {
                                     if let Ok((frames, _, _)) = t.send_race_and_collect(
                                         &cmd_get_audio_source(),
                                         RACE_GET_AUDIO_SOURCE,
-                                        180,
+                                        200,
                                     ) {
                                         for f in &frames {
                                             apply_frame(&mut d, f);
                                         }
-                                        if d.focus_lock_24g && d.active_source != "dongle" {
+                                        if d.connection_mode == "dongle"
+                                            && d.focus_lock_24g
+                                            && d.active_source != "dongle"
+                                        {
                                             let _ = t.send_race_and_collect(
                                                 &cmd_set_audio_source("dongle"),
                                                 RACE_SET_AUDIO_SOURCE,
-                                                200,
+                                                220,
                                             );
                                             d.active_source = "dongle".to_string();
                                         }
@@ -1147,7 +1357,7 @@ fn main() {
                                         if let Ok((frames, _, _)) = t.send_race_and_collect(
                                             &cmd_get_paired_bt_list(),
                                             RACE_GET_PAIRED_BT_LIST,
-                                            320,
+                                            380,
                                         ) {
                                             for f in &frames {
                                                 apply_frame(&mut d, f);
@@ -1156,25 +1366,19 @@ fn main() {
                                     }
                                 }
                             } else {
-                                // Hysteresis: require 3 consecutive missed pings (~7.5s) before declaring offline,
-                                // eliminating transient RF/USB hiccups that previously caused repeated connect toasts.
+                                // Hysteresis: require 3 consecutive missed heartbeats (~7.5s) before declaring offline
                                 consecutive_misses = consecutive_misses.saturating_add(1);
                                 if consecutive_misses >= 3 || !d.headset_connected {
                                     d.headset_connected = false;
                                     d.battery = None;
                                 }
                             }
-                        } else {
-                            // USB Dongle physically unplugged -> offline immediately
-                            consecutive_misses = 3;
-                            d.dongle_present = false;
-                            d.headset_connected = false;
-                            d.battery = None;
                         }
                         d.clone()
                     };
 
                     update_tray_tooltip(&handle, &snapshot, is_en(&bg_lang));
+                    update_tray_battery_icon(&handle, &snapshot, &bg_tray_cache);
                     let _ = handle.emit("akg://state", snapshot.clone());
 
                     // Show connection popup ONLY on a genuine offline -> online transition
@@ -1218,6 +1422,7 @@ fn main() {
             set_smart_audio_video,
             set_silent_now,
             set_chat_optimizer,
+            set_call_audio_profile,
             set_call_listen_eq,
             set_call_voice_eq,
             set_mic_gain,

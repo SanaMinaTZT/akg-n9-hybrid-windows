@@ -43,8 +43,9 @@ export const DICT = {
   zh: {
     studioConsole: '声学控制台',
     dongleOnline: (ms: number) => `2.4GHz 接收器 • ${ms}ms`,
+    btOnline: (ms: number) => `蓝牙直连 (SPP) • ${ms}ms`,
     dongleStandby: '接收器就绪 • 等待耳机开机',
-    dongleOffline: '未检测到 2.4GHz 接收器',
+    dongleOffline: '未连接 (请插 2.4G 或连蓝牙)',
     colorBlack: '曜石黑',
     colorWhite: '云母白',
     colorTipAuto: '已自动识别配色，点击可手动切换黑/白外观',
@@ -55,11 +56,13 @@ export const DICT = {
     minimizeTip: '最小化',
     hideTrayTip: '隐藏到系统托盘',
     batteryLabel: '电量',
-    dongleBadgeOn: (hsFw: string, dgFw: string) =>
-      hsFw && hsFw !== '--'
-        ? `耳机 ${hsFw} · 接收器 ${dgFw}`
-        : `2.4GHz 已连接 · 接收器 ${dgFw}`,
-    dongleBadgeOff: '等待耳机连入 2.4GHz',
+    dongleBadgeOn: (hsFw: string, dgFw: string, mode: string) =>
+      mode === 'bluetooth'
+        ? (hsFw && hsFw !== '--' ? `蓝牙直连 · 耳机 ${hsFw}` : '蓝牙直连 (SPP)')
+        : (hsFw && hsFw !== '--'
+            ? `耳机 ${hsFw} · 接收器 ${dgFw}`
+            : `2.4GHz 已连接 · 接收器 ${dgFw}`),
+    dongleBadgeOff: '等待 2.4GHz 或蓝牙连入',
     audioSources: '音频来源',
     focusLockBtn: '2.4G 锁',
     focusLockTip: '开启后将自动把抢占音源拉回电脑 2.4GHz',
@@ -111,7 +114,11 @@ export const DICT = {
     spatial3d: '3D 空间音频',
     spatial3dLockedTip: '开启 Hi-Res 高解析音频时硬件自动禁用空间音频',
     spatial3dTip: '切换 3D 空间音频与场景模式',
-    spatialModes: ['电影', '音乐', '游戏'] as const,
+    spatialModes: [
+      { id: 1, label: '音乐' },
+      { id: 2, label: '电影' },
+      { id: 3, label: '游戏' },
+    ] as const,
     lowVolEq: '低音量动态均衡',
     lowVolEqLockedTip: '开启 Hi-Res 高解析音频时硬件自动禁用低音量补偿',
     lowVolEqTip: '低音量聆听时自动增强高低频细节',
@@ -132,10 +139,15 @@ export const DICT = {
     callHint: '收听与麦克风独立调校',
     chatOptimizer: '通话音量自动均衡 (Sound Level Optimizer)',
     chatOptimizerTip: '自动平衡对方远近音量波动，避免忽大忽小',
+    callAudioProfile: '耳机音频场景 (Audio Profile)',
+    callProfiles: [
+      { id: 8, label: '娱乐 / 音乐模式' },
+      { id: 9, label: '通话增强模式' },
+    ] as const,
     callListenEq: '对方人声增强 (Listen Sound)',
+    callListenModes: ['关闭', '自然', '高音增强', '低音增强'] as const,
     callVoiceEq: '自身麦克风音色 (Speak Voice)',
-    callEqModes: ['标准', '自然', '明亮', '浑厚'] as const,
-    micGain: '麦克风拾音增益',
+    callVoiceModes: ['关闭', '自然', '浑厚', '明亮'] as const,
     smartTitle: '智能播放与听力保护',
     autoPlayPause: '佩戴自动播放 / 暂停',
     autoPlayPauseTip: '摘下耳机自动暂停播放，戴上自动恢复',
@@ -197,6 +209,7 @@ export const DICT = {
     openConsole: '打开主控台',
     openConsoleTip: '打开 AKG Studio 主控台',
     toastBadge: '2.4GHz 已连接',
+    toastBadgeBt: '蓝牙直连已连接',
     toastClickTip: '点击打开 AKG Studio 主控台',
     // Live feedback toasts
     fbFocusOn: '已开启 2.4GHz 独占防抢占锁',
@@ -233,7 +246,7 @@ export const DICT = {
     fbChatOptOff: '已关闭通话音量自动均衡',
     fbCallListen: (m: string) => `听筒人声增强已设为「${m}」`,
     fbCallVoice: (m: string) => `麦克风音色已设为「${m}」`,
-    fbMicGain: (lvl: number) => `麦克风增益已设为 ${lvl}`,
+    fbCallProfile: (m: string) => `音频场景已切换为「${m}」`,
     fbAutoPlayOn: '已开启佩戴自动播放/暂停',
     fbAutoPlayOff: '已关闭佩戴自动播放/暂停',
     fbMaxVolOn: '已开启 85dB 最大音量保护',
@@ -253,8 +266,9 @@ export const DICT = {
   en: {
     studioConsole: 'Studio Console',
     dongleOnline: (ms: number) => `2.4GHz Dongle • ${ms}ms`,
+    btOnline: (ms: number) => `Bluetooth SPP • ${ms}ms`,
     dongleStandby: 'Dongle Ready • Waiting for Headset',
-    dongleOffline: '2.4GHz Dongle Not Detected',
+    dongleOffline: 'Not Connected (2.4GHz or BT)',
     colorBlack: 'Obsidian Black',
     colorWhite: 'Mica White',
     colorTipAuto: 'Color auto-detected — click to override Black / White view',
@@ -265,11 +279,13 @@ export const DICT = {
     minimizeTip: 'Minimize',
     hideTrayTip: 'Hide to system tray',
     batteryLabel: 'BATTERY',
-    dongleBadgeOn: (hsFw: string, dgFw: string) =>
-      hsFw && hsFw !== '--'
-        ? `Headset ${hsFw} · Dongle ${dgFw}`
-        : `2.4GHz Linked · Dongle ${dgFw}`,
-    dongleBadgeOff: 'Waiting for 2.4GHz Link',
+    dongleBadgeOn: (hsFw: string, dgFw: string, mode: string) =>
+      mode === 'bluetooth'
+        ? (hsFw && hsFw !== '--' ? `Bluetooth SPP · FW ${hsFw}` : 'Bluetooth SPP Linked')
+        : (hsFw && hsFw !== '--'
+            ? `Headset ${hsFw} · Dongle ${dgFw}`
+            : `2.4GHz Linked · Dongle ${dgFw}`),
+    dongleBadgeOff: 'Waiting for 2.4GHz or Bluetooth',
     audioSources: 'AUDIO SOURCES',
     focusLockBtn: '2.4G Lock',
     focusLockTip: 'Automatically pulls audio focus back to PC 2.4GHz if Bluetooth interrupts',
@@ -321,7 +337,11 @@ export const DICT = {
     spatial3d: 'Spatial 3D',
     spatial3dLockedTip: 'Hardware disables Spatial 3D while Hi-Res 96kHz is active',
     spatial3dTip: 'Toggle 3D Spatial Audio & acoustic scene',
-    spatialModes: ['Movie', 'Music', 'Game'] as const,
+    spatialModes: [
+      { id: 1, label: 'Music' },
+      { id: 2, label: 'Movie' },
+      { id: 3, label: 'Game' },
+    ] as const,
     lowVolEq: 'Low-Volume EQ',
     lowVolEqLockedTip: 'Hardware disables Low-Volume EQ while Hi-Res 96kHz is active',
     lowVolEqTip: 'Dynamic loudness compensation at low volume',
@@ -342,10 +362,15 @@ export const DICT = {
     callHint: 'Independent Listen & Mic DSP tuning',
     chatOptimizer: 'Sound Level Optimizer',
     chatOptimizerTip: 'Normalizes caller volume fluctuations automatically',
+    callAudioProfile: 'Audio Mode Profile',
+    callProfiles: [
+      { id: 8, label: 'Entertainment / Music' },
+      { id: 9, label: 'Call Mode' },
+    ] as const,
     callListenEq: 'Listen Sound Setting',
+    callListenModes: ['Off', 'Natural', 'Treble+', 'Bass+'] as const,
     callVoiceEq: 'Speak Voice Setting',
-    callEqModes: ['Off', 'Natural', 'Bright', 'Powerful'] as const,
-    micGain: 'Microphone Gain Level',
+    callVoiceModes: ['Off', 'Natural', 'Powerful', 'Bright'] as const,
     smartTitle: 'Smart Playback & Protection',
     autoPlayPause: 'Auto Play & Pause',
     autoPlayPauseTip: 'Wear sensor pauses music when removed and resumes when worn',
@@ -407,6 +432,7 @@ export const DICT = {
     openConsole: 'Open Console',
     openConsoleTip: 'Open AKG Studio Console',
     toastBadge: '2.4GHz CONNECTED',
+    toastBadgeBt: 'BLUETOOTH CONNECTED',
     toastClickTip: 'Click to open AKG Studio Console',
     // Live feedback toasts
     fbFocusOn: '2.4GHz Focus Lock enabled',
@@ -443,7 +469,7 @@ export const DICT = {
     fbChatOptOff: 'Sound Level Optimizer disabled',
     fbCallListen: (m: string) => `Call Listen Sound set to "${m}"`,
     fbCallVoice: (m: string) => `Call Speak Voice set to "${m}"`,
-    fbMicGain: (lvl: number) => `Mic Gain set to ${lvl}`,
+    fbCallProfile: (m: string) => `Audio profile switched to "${m}"`,
     fbAutoPlayOn: 'Auto Play & Pause enabled',
     fbAutoPlayOff: 'Auto Play & Pause disabled',
     fbMaxVolOn: 'Max Volume Limiter (85dB) enabled',

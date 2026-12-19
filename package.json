@@ -1,7 +1,7 @@
 {
   "name": "akg-studio",
-  "version": "0.1.0",
-  "description": "Open-source Windows Studio Console for AKG N9 Hybrid over 2.4GHz USB-C Dongle (Airoha RACE HID)",
+  "version": "0.2.0",
+  "description": "Open-source Windows Studio Console for AKG N9 Hybrid over 2.4GHz USB-C Dongle & native Windows Bluetooth RFCOMM (Airoha RACE)",
   "type": "module",
   "scripts": {
     "dev": "vite",

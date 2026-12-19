@@ -1,6 +1,6 @@
 [package]
 name = "akg-studio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Open-source Windows Studio Console for AKG N9 Hybrid"
 authors = ["AKG Studio Contributors"]
 edition = "2021"
@@ -26,6 +26,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Bluetooth",
+    "Win32_Networking_WinSock",
     "Win32_Security",
 ] }
 

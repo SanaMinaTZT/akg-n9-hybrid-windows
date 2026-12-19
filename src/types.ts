@@ -22,6 +22,7 @@ export interface FirmwareCapabilities {
 export interface DeviceState {
   donglePresent: boolean;
   headsetConnected: boolean;
+  connectionMode: 'dongle' | 'bluetooth' | 'none';
   modelName: string;
   sku: string;
   firmwareDongle: string;
@@ -62,9 +63,10 @@ export interface DeviceState {
   silentNowRingtone: boolean;
   // Call / Chat Settings
   chatOptimizerOn: boolean;
-  callListenEq: number; // 4=Off, 5=Natural, 6=Bright, 7=Powerful
-  callVoiceEq: number; // 0=Off, 1=Natural, 2=Bright, 3=Powerful
-  micGainLevel: number; // 0..10
+  callAudioProfile: number; // 8=Entertainment, 9=Call
+  callListenEq: number; // 4=Off, 5=Natural, 6=Treble+, 7=Bass+
+  callVoiceEq: number; // 0=Off, 1=Natural, 2=Powerful, 3=Bright
+  micGainLevel: number;
   // Voice Prompts & Gestures
   voicePromptOn: boolean;
   voicePromptLang: number;
@@ -116,6 +118,7 @@ export const DEFAULT_CAPABILITIES: FirmwareCapabilities = {
 export const DEFAULT_STATE: DeviceState = {
   donglePresent: false,
   headsetConnected: false,
+  connectionMode: 'none',
   modelName: 'AKG N9 Hybrid',
   sku: '--',
   firmwareDongle: '--',
@@ -134,7 +137,7 @@ export const DEFAULT_STATE: DeviceState = {
   peqActiveSlot: 1,
   hiResAudio: true,
   spatial3dOn: false,
-  spatial3dMode: 2,
+  spatial3dMode: 1,
   lowVolEq: false,
   personiFiOn: false,
   smartTalkOn: false,
@@ -151,8 +154,9 @@ export const DEFAULT_STATE: DeviceState = {
   silentNowDurationMin: 30,
   silentNowRingtone: true,
   chatOptimizerOn: false,
-  callListenEq: 4,
-  callVoiceEq: 0,
+  callAudioProfile: 8,
+  callListenEq: 5,
+  callVoiceEq: 1,
   micGainLevel: 0,
   voicePromptOn: true,
   voicePromptLang: 0,

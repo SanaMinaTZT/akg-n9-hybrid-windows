@@ -440,30 +440,42 @@ mod live_tests {
         println!("  [OK] Headset FW = {}", st.firmware_headset);
         assert_ne!(st.firmware_headset, "--");
 
-        // 1. ANC modes + readback
-        for (mode, expected_filter) in [
-            ("anc", 1u8),
-            ("talkthru", 9u8),
-            ("ambient", 10u8),
-            ("off", 0u8),
-            ("ambient", 10u8),
-        ] {
-            assert_ack_ok(t.send_race_and_collect(&cmd_set_anc_mode(mode), RACE_DSP_ANC_CTRL, 260), RACE_DSP_ANC_CTRL, &format!("SET mode={mode}"));
+        // 1. ANC modes + readback (only when wear sensor reports on-head; off-head returns status=0x01)
+        let (probe_anc, _, _) = t.send_race_and_collect(&cmd_set_anc_mode("anc"), RACE_DSP_ANC_CTRL, 260).unwrap();
+        let anc_probe_status = probe_anc
+            .iter()
+            .find(|f| f.race_id == RACE_DSP_ANC_CTRL)
+            .and_then(|f| f.payload.first().copied())
+            .unwrap_or(0xFF);
+        assert!(anc_probe_status == 0 || anc_probe_status == 1, "Unexpected ANC probe status=0x{anc_probe_status:02X}");
+        if anc_probe_status == 0 {
+            for (mode, expected_filter) in [
+                ("anc", 1u8),
+                ("talkthru", 9u8),
+                ("ambient", 10u8),
+                ("off", 0u8),
+                ("ambient", 10u8),
+            ] {
+                assert_ack_ok(t.send_race_and_collect(&cmd_set_anc_mode(mode), RACE_DSP_ANC_CTRL, 260), RACE_DSP_ANC_CTRL, &format!("SET mode={mode}"));
+                std::thread::sleep(Duration::from_millis(320));
+                let (frames, _, _) = t.send_race_and_collect(&cmd_get_anc_status(), RACE_MMI_GET_ENUM, 350).unwrap();
+                let anc_f = frames.iter().find(|f| f.race_id == RACE_MMI_GET_ENUM && f.payload.len() >= 4 && f.payload[0] == 5).unwrap();
+                assert_eq!(anc_f.payload[3], expected_filter, "Mode {mode} did not stick!");
+            }
+
+            // 2. Adaptive ANC (0x0E17)
+            assert_ack_ok(t.send_race_and_collect(&cmd_set_anc_mode("anc"), RACE_DSP_ANC_CTRL, 260), RACE_DSP_ANC_CTRL, "Switch ANC for AdaptANC");
             std::thread::sleep(Duration::from_millis(320));
-            let (frames, _, _) = t.send_race_and_collect(&cmd_get_anc_status(), RACE_MMI_GET_ENUM, 350).unwrap();
-            let anc_f = frames.iter().find(|f| f.race_id == RACE_MMI_GET_ENUM && f.payload.len() >= 4 && f.payload[0] == 5).unwrap();
-            assert_eq!(anc_f.payload[3], expected_filter, "Mode {mode} did not stick!");
+            let (init_ad_f, _, _) = t.send_race_and_collect(&cmd_get_adaptive_anc(), RACE_DSP_ANC_GAIN_CTRL, 240).unwrap();
+            let init_ad = init_ad_f.iter().find(|f| f.race_id == RACE_DSP_ANC_GAIN_CTRL && f.payload.len() >= 3).map(|f| f.payload[2] != 0).unwrap_or(false);
+            assert_ack_ok(t.send_race_and_collect(&cmd_set_adaptive_anc(false), RACE_DSP_ANC_GAIN_CTRL, 240), RACE_DSP_ANC_GAIN_CTRL, "Adaptive ANC OFF");
+            assert_ack_ok(t.send_race_and_collect(&cmd_set_adaptive_anc(true), RACE_DSP_ANC_GAIN_CTRL, 240), RACE_DSP_ANC_GAIN_CTRL, "Adaptive ANC ON");
+            let _ = t.send_race_and_collect(&cmd_set_adaptive_anc(init_ad), RACE_DSP_ANC_GAIN_CTRL, 240);
+        } else {
+            println!("  [OK] Headset off-head (wear-sensor status=0x01) — skipping on-head-only ANC cycle");
         }
 
-        // 2. Adaptive ANC (0x0E17) & AutoComp (inverted 0x0E13/0x0E26)
-        assert_ack_ok(t.send_race_and_collect(&cmd_set_anc_mode("anc"), RACE_DSP_ANC_CTRL, 260), RACE_DSP_ANC_CTRL, "Switch ANC for AdaptANC");
-        std::thread::sleep(Duration::from_millis(320));
-        let (init_ad_f, _, _) = t.send_race_and_collect(&cmd_get_adaptive_anc(), RACE_DSP_ANC_GAIN_CTRL, 240).unwrap();
-        let init_ad = init_ad_f.iter().find(|f| f.race_id == RACE_DSP_ANC_GAIN_CTRL && f.payload.len() >= 3).map(|f| f.payload[2] != 0).unwrap_or(false);
-        assert_ack_ok(t.send_race_and_collect(&cmd_set_adaptive_anc(false), RACE_DSP_ANC_GAIN_CTRL, 240), RACE_DSP_ANC_GAIN_CTRL, "Adaptive ANC OFF");
-        assert_ack_ok(t.send_race_and_collect(&cmd_set_adaptive_anc(true), RACE_DSP_ANC_GAIN_CTRL, 240), RACE_DSP_ANC_GAIN_CTRL, "Adaptive ANC ON");
-        let _ = t.send_race_and_collect(&cmd_set_adaptive_anc(init_ad), RACE_DSP_ANC_GAIN_CTRL, 240);
-
+        // AutoComp (inverted 0x0E13/0x0E26)
         let (init_ac_f, _, _) = t.send_race_and_collect(&cmd_get_auto_comp(), RACE_DSP_FULL_ADAPTIVE_ANC, 240).unwrap();
         let init_ac = init_ac_f.iter().find(|f| f.race_id == RACE_DSP_FULL_ADAPTIVE_ANC && f.payload.len() >= 9).map(|f| f.payload[8] == 0).unwrap_or(false);
         assert_ack_ok(t.send_race_and_collect(&cmd_set_auto_comp(true), RACE_DSP_ANC_AUTO_COMP_SET, 240), RACE_DSP_ANC_AUTO_COMP_SET, "AutoComp ON");

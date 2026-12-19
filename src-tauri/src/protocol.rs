@@ -14,8 +14,10 @@ pub const RACE_GET_SAFE_SOUND: u16 = 0x0014;      // 20: Max Volume Limiter (85d
 pub const RACE_SET_SAFE_SOUND: u16 = 0x0015;      // 21: Max Volume Limiter (85dB) set
 pub const RACE_SET_LR_BALANCE: u16 = 0x0036;      // 54
 pub const RACE_GET_LR_BALANCE: u16 = 0x0037;      // 55
-pub const RACE_SET_CHAT_OPTIMIZER: u16 = 0x0052;  // 82: Call Sound Level Optimizer set
-pub const RACE_GET_CHAT_OPTIMIZER: u16 = 0x0053;  // 83: Call Sound Level Optimizer get
+pub const RACE_SET_AUDIO_LIMITER: u16 = 0x0050;   // 80: Call Sound Level Optimizer set (AudioLimiter)
+pub const RACE_GET_AUDIO_LIMITER: u16 = 0x0051;   // 81: Call Sound Level Optimizer get (AudioLimiter)
+pub const RACE_SET_CHAT_OPTIMIZER: u16 = 0x0052;  // 82: Legacy Chat Optimizer set
+pub const RACE_GET_CHAT_OPTIMIZER: u16 = 0x0053;  // 83: Legacy Chat Optimizer get
 pub const RACE_SET_AUDIO_SOURCE: u16 = 0x0054;    // 84
 pub const RACE_GET_AUDIO_SOURCE: u16 = 0x0055;    // 85
 pub const RACE_CONNECT_BT_DEVICE: u16 = 0x0056;   // 86: Connect paired BT device by MAC
@@ -112,6 +114,7 @@ impl Default for FirmwareCapabilities {
 pub struct DeviceState {
     pub dongle_present: bool,
     pub headset_connected: bool,
+    pub connection_mode: String,  // "dongle" | "bluetooth" | "none"
     pub model_name: String,
     pub sku: String,              // "20D8 (Global)" | "20D9 (CN)" | "--"
     pub firmware_dongle: String,  // e.g. "0.3.4"
@@ -132,14 +135,14 @@ pub struct DeviceState {
     pub peq_active_slot: u8, // Dynamic firmware PEQ slot (usually 1)
     pub hi_res_audio: bool,
     pub spatial_3d_on: bool,
-    pub spatial_3d_mode: u8, // 0=Movie, 1=Music, 2=Game
+    pub spatial_3d_mode: u8, // Official Spatial3DInfo: 1=Music, 2=Movie, 3=Game
     pub low_vol_eq: bool,
     pub personi_fi_on: bool,
     // Smart Playback & Protection
     pub smart_talk_on: bool,
     pub smart_talk_sec: u8, // 5, 15, 20
     pub lr_balance_on: bool,
-    pub lr_balance_level: u8, // 0..200, 100=center
+    pub lr_balance_level: u8, // Official LeftRightBalanceCard: 84..116, 100=center (-16..+16)
     pub auto_power_off_on: bool,
     pub auto_power_off_min: u16, // 15, 30, 60, 120
     pub auto_play_pause: bool,   // Wear detection (IR)
@@ -151,10 +154,11 @@ pub struct DeviceState {
     pub silent_now_duration_min: u16,
     pub silent_now_ringtone: bool,
     // Call / Chat Settings
-    pub chat_optimizer_on: bool, // Sound Level Optimizer
-    pub call_listen_eq: u8,      // 4=Off/Natural, 5=Natural, 6=Bright, 7=Powerful
-    pub call_voice_eq: u8,       // 0=Off/Natural, 1=Natural, 2=Bright, 3=Powerful
-    pub mic_gain_level: u8,      // 0..10
+    pub chat_optimizer_on: bool, // Sound Level Optimizer (AudioLimiter 0x0051/0x0050)
+    pub call_audio_profile: u8,  // 8=Entertainment/Music, 9=Call
+    pub call_listen_eq: u8,      // 4=Off, 5=Natural, 6=Treble+, 7=Bass+
+    pub call_voice_eq: u8,       // 0=Off, 1=Natural, 2=Powerful, 3=Bright
+    pub mic_gain_level: u8,      // 0..10 (retained for API compat)
     // Voice Prompts & Gestures
     pub voice_prompt_on: bool,
     pub voice_prompt_lang: u8,       // 0=EN, 1=ZH, ...
@@ -174,6 +178,7 @@ impl Default for DeviceState {
         Self {
             dongle_present: false,
             headset_connected: false,
+            connection_mode: "none".to_string(),
             model_name: "AKG N9 Hybrid".to_string(),
             sku: "--".to_string(),
             firmware_dongle: "--".to_string(),
@@ -192,7 +197,7 @@ impl Default for DeviceState {
             peq_active_slot: 1,
             hi_res_audio: true,
             spatial_3d_on: false,
-            spatial_3d_mode: 2,
+            spatial_3d_mode: 1, // Music
             low_vol_eq: false,
             personi_fi_on: false,
             smart_talk_on: false,
@@ -209,8 +214,9 @@ impl Default for DeviceState {
             silent_now_duration_min: 30,
             silent_now_ringtone: true,
             chat_optimizer_on: false,
-            call_listen_eq: 4,
-            call_voice_eq: 0,
+            call_audio_profile: 8,
+            call_listen_eq: 5,
+            call_voice_eq: 1,
             mic_gain_level: 0,
             voice_prompt_on: true,
             voice_prompt_lang: 0,
@@ -505,7 +511,8 @@ pub fn cmd_get_spatial_3d() -> Vec<u8> {
     build_race_cmd(RACE_GET_3D_SPATIAL, &[])
 }
 pub fn cmd_set_spatial_3d(enabled: bool, mode: u8) -> Vec<u8> {
-    build_race_cmd(RACE_SET_3D_SPATIAL, &[u8::from(enabled), mode.min(2)])
+    // Official Spatial3DInfo: 1=Music, 2=Movie, 3=Game
+    build_race_cmd(RACE_SET_3D_SPATIAL, &[u8::from(enabled), mode.clamp(1, 3)])
 }
 
 pub fn cmd_get_low_vol_eq() -> Vec<u8> {
@@ -533,7 +540,8 @@ pub fn cmd_get_lr_balance() -> Vec<u8> {
     build_race_cmd(RACE_GET_LR_BALANCE, &[])
 }
 pub fn cmd_set_lr_balance(enabled: bool, level: u8) -> Vec<u8> {
-    build_race_cmd(RACE_SET_LR_BALANCE, &[u8::from(enabled), level.min(200)])
+    // Official LeftRightBalanceCard: -16..+16 -> 84..116 (100 = Center)
+    build_race_cmd(RACE_SET_LR_BALANCE, &[u8::from(enabled), level.clamp(84, 116)])
 }
 
 pub fn cmd_get_voice_aware_state() -> Vec<u8> {
@@ -644,6 +652,12 @@ pub fn cmd_set_silent_now(
     )
 }
 
+pub fn cmd_get_audio_limiter() -> Vec<u8> {
+    build_race_cmd(RACE_GET_AUDIO_LIMITER, &[])
+}
+pub fn cmd_set_audio_limiter(enabled: bool) -> Vec<u8> {
+    build_race_cmd(RACE_SET_AUDIO_LIMITER, &[u8::from(enabled)])
+}
 pub fn cmd_get_chat_optimizer() -> Vec<u8> {
     build_race_cmd(RACE_GET_CHAT_OPTIMIZER, &[])
 }
@@ -889,7 +903,9 @@ pub fn apply_frame(state: &mut DeviceState, frame: &RaceFrame) {
         RACE_GET_3D_SPATIAL => {
             if p.len() >= 3 && p[0] == 0 {
                 state.spatial_3d_on = p[1] != 0;
-                state.spatial_3d_mode = p[2].min(2);
+                if (1..=3).contains(&p[2]) {
+                    state.spatial_3d_mode = p[2];
+                }
             }
         }
         RACE_GET_LOW_VOL_EQ => {
@@ -918,10 +934,10 @@ pub fn apply_frame(state: &mut DeviceState, frame: &RaceFrame) {
         RACE_GET_LR_BALANCE => {
             if p.len() >= 3 && p[0] == 0 {
                 state.lr_balance_on = p[1] != 0;
-                state.lr_balance_level = p[2].min(200);
+                state.lr_balance_level = p[2].clamp(84, 116);
             }
         }
-        RACE_GET_CHAT_OPTIMIZER => {
+        RACE_GET_AUDIO_LIMITER | RACE_GET_CHAT_OPTIMIZER => {
             if p.len() >= 2 && p[0] == 0 {
                 state.chat_optimizer_on = p[1] != 0;
                 state.capabilities.call_settings = true;
@@ -990,6 +1006,9 @@ pub fn apply_frame(state: &mut DeviceState, frame: &RaceFrame) {
                     19 if p.len() >= 6 => {
                         state.call_voice_eq = p[3];
                         state.call_listen_eq = p[4];
+                        if p[5] == 8 || p[5] == 9 {
+                            state.call_audio_profile = p[5];
+                        }
                         state.capabilities.call_settings = true;
                     }
                     _ => {}

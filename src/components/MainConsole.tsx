@@ -140,16 +140,13 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
   };
 
   const commitLrBalance = (v: number) => {
-    const lbl = v === 100 ? t.lrCenter : v < 100 ? `L${100 - v}` : `R${v - 100}`;
+    const clamped = Math.max(84, Math.min(116, v));
+    const lbl = clamped === 100 ? t.lrCenter : clamped < 100 ? `L${100 - clamped}` : `R${clamped - 100}`;
     runCmd(
       'set_lr_balance',
-      { enabled: v !== 100, level: v },
-      v === 100 ? t.fbLrCenter : t.fbLrSet(lbl),
+      { enabled: clamped !== 100, level: clamped },
+      clamped === 100 ? t.fbLrCenter : t.fbLrSet(lbl),
     );
-  };
-
-  const commitMicGain = (lvl: number) => {
-    runCmd('set_mic_gain', { level: lvl }, t.fbMicGain(lvl));
   };
 
   const toggleColor = () => {
@@ -184,10 +181,22 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
         </div>
 
         <div className="titlebar-right">
-          <div className={`status-pill ${state.headsetConnected ? 'online' : state.donglePresent ? 'standby' : 'offline'}`}>
+          <div
+            className={`status-pill ${
+              state.headsetConnected
+                ? state.connectionMode === 'bluetooth'
+                  ? 'bt-online'
+                  : 'online'
+                : state.donglePresent
+                  ? 'standby'
+                  : 'offline'
+            }`}
+          >
             <span className="dot" />
             {state.headsetConnected
-              ? t.dongleOnline(state.latencyMs)
+              ? state.connectionMode === 'bluetooth'
+                ? t.btOnline(state.latencyMs)
+                : t.dongleOnline(state.latencyMs)
               : state.donglePresent
                 ? t.dongleStandby
                 : t.dongleOffline}
@@ -260,11 +269,15 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
             label={t.batteryLabel}
           />
 
-          <div className="dongle-badge" title={`SKU: ${state.sku}`}>
-            <Radio size={13} className="amber-text" />
+          <div className="dongle-badge" title={`Link: ${state.sku}`}>
+            {state.connectionMode === 'bluetooth' ? (
+              <Bluetooth size={13} className="cyan-text" />
+            ) : (
+              <Radio size={13} className="amber-text" />
+            )}
             <span>
               {state.headsetConnected
-                ? t.dongleBadgeOn(state.firmwareHeadset, state.firmwareDongle)
+                ? t.dongleBadgeOn(state.firmwareHeadset, state.firmwareDongle, state.connectionMode)
                 : t.dongleBadgeOff}
             </span>
           </div>
@@ -605,37 +618,41 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                     className={`enhance-pill ${state.spatial3dOn ? 'active' : ''}`}
                     disabled={state.hiResAudio}
                     title={state.hiResAudio ? t.spatial3dLockedTip : t.spatial3dTip}
-                    onClick={() =>
+                    onClick={() => {
+                      const modeId =
+                        state.spatial3dMode >= 1 && state.spatial3dMode <= 3
+                          ? state.spatial3dMode
+                          : 1;
+                      const modeLbl =
+                        t.spatialModes.find((m) => m.id === modeId)?.label ?? t.spatialModes[0].label;
                       runCmd(
                         'set_spatial_3d',
                         {
                           enabled: !state.spatial3dOn,
-                          mode: state.spatial3dMode,
+                          mode: modeId,
                         },
-                        !state.spatial3dOn
-                          ? t.fbSpatialOn(t.spatialModes[state.spatial3dMode] ?? t.spatialModes[1])
-                          : t.fbSpatialOff,
-                      )
-                    }
+                        !state.spatial3dOn ? t.fbSpatialOn(modeLbl) : t.fbSpatialOff,
+                      );
+                    }}
                   >
                     <span>{t.spatial3d}</span>
                   </button>
 
                   {state.spatial3dOn && !state.hiResAudio && (
                     <div className="spatial-modes">
-                      {t.spatialModes.map((modeName, idx) => (
+                      {t.spatialModes.map((m) => (
                         <button
-                          key={idx}
-                          className={`dur-chip ${state.spatial3dMode === idx ? 'active' : ''}`}
+                          key={m.id}
+                          className={`dur-chip ${state.spatial3dMode === m.id ? 'active' : ''}`}
                           onClick={() =>
                             runCmd(
                               'set_spatial_3d',
-                              { enabled: true, mode: idx },
-                              t.fbSpatialOn(modeName),
+                              { enabled: true, mode: m.id },
+                              t.fbSpatialOn(m.label),
                             )
                           }
                         >
-                          {modeName}
+                          {m.label}
                         </button>
                       ))}
                     </div>
@@ -738,10 +755,10 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                   </div>
                   <input
                     type="range"
-                    min={0}
-                    max={200}
-                    step={10}
-                    value={state.lrBalanceLevel}
+                    min={84}
+                    max={116}
+                    step={1}
+                    value={Math.max(84, Math.min(116, state.lrBalanceLevel))}
                     disabled={state.hiResAudio}
                     onPointerDown={() => onDragStateChange(true)}
                     onChange={(e) => {
@@ -861,11 +878,11 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                     <div className="slider-head">
                       <span>{t.callListenEq}</span>
                       <span className="mono-val">
-                        {t.callEqModes[Math.max(0, Math.min(3, state.callListenEq - 4))]}
+                        {t.callListenModes[Math.max(0, Math.min(3, state.callListenEq - 4))]}
                       </span>
                     </div>
                     <div className="va-pills">
-                      {t.callEqModes.map((lbl, idx) => {
+                      {t.callListenModes.map((lbl, idx) => {
                         const code = 4 + idx;
                         return (
                           <button
@@ -887,11 +904,11 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                     <div className="slider-head">
                       <span>{t.callVoiceEq}</span>
                       <span className="mono-val">
-                        {t.callEqModes[Math.max(0, Math.min(3, state.callVoiceEq))]}
+                        {t.callVoiceModes[Math.max(0, Math.min(3, state.callVoiceEq))]}
                       </span>
                     </div>
                     <div className="va-pills">
-                      {t.callEqModes.map((lbl, idx) => (
+                      {t.callVoiceModes.map((lbl, idx) => (
                         <button
                           key={idx}
                           disabled={!caps.callSettings}
@@ -910,33 +927,31 @@ export const MainConsole: React.FC<MainConsoleProps> = ({
                 <div className="slider-box">
                   <div className="slider-head">
                     <span className="flex-center">
-                      <Mic size={13} className="amber-text" /> {t.micGain}
+                      <Mic size={13} className="amber-text" /> {t.callAudioProfile}
                     </span>
-                    <span className="mono-val">{state.micGainLevel} / 10</span>
+                    <span className="mono-val">
+                      {t.callProfiles.find((p) => p.id === state.callAudioProfile)?.label ??
+                        t.callProfiles[0].label}
+                    </span>
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={10}
-                    step={1}
-                    disabled={!caps.callSettings}
-                    value={state.micGainLevel}
-                    onPointerDown={() => onDragStateChange(true)}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      setState((s) => ({ ...s, micGainLevel: v }));
-                    }}
-                    onPointerUp={(e) => {
-                      onDragStateChange(false);
-                      commitMicGain(Number((e.target as HTMLInputElement).value));
-                    }}
-                    onPointerCancel={() => onDragStateChange(false)}
-                    onBlur={() => onDragStateChange(false)}
-                    onKeyUp={(e) =>
-                      commitMicGain(Number((e.target as HTMLInputElement).value))
-                    }
-                    className="studio-range"
-                  />
+                  <div className="va-pills cols-2">
+                    {t.callProfiles.map((p) => (
+                      <button
+                        key={p.id}
+                        disabled={!caps.callSettings}
+                        className={`mini-pill ${state.callAudioProfile === p.id ? 'active' : ''}`}
+                        onClick={() =>
+                          runCmd(
+                            'set_call_audio_profile',
+                            { profile: p.id },
+                            t.fbCallProfile(p.label),
+                          )
+                        }
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 

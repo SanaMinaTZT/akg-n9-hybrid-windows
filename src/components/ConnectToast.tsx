@@ -34,7 +34,9 @@ export const ConnectToast: React.FC<ConnectToastProps> = ({ state, animKey, lang
       <div className="toast-shimmer" />
       <div className="toast-badge">
         <Radio size={11} className="amber-text" />
-        <span>{t.toastBadge}</span>
+        <span>
+          {state.connectionMode === 'bluetooth' ? t.toastBadgeBt : t.toastBadge}
+        </span>
       </div>
 
       <div className="toast-visual">
