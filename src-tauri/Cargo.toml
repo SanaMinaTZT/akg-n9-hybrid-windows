@@ -1,8 +1,8 @@
 [package]
-name = "akg-studio"
+name = "akg-n9-hybrid-windows"
 version = "0.2.0"
 description = "Open-source Windows Studio Console for AKG N9 Hybrid"
-authors = ["AKG Studio Contributors"]
+authors = ["AKG N9 Hybrid for Windows Contributors"]
 edition = "2021"
 
 [build-dependencies]

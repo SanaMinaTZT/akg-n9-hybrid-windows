@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Help other **AKG N9 Hybrid** owners! Share whether AKG Studio works on your firmware & regional unit, or suggest improvements.
+        Help other **AKG N9 Hybrid** owners! Share whether AKG N9 Hybrid for Windows works on your firmware & regional unit, or suggest improvements.
         欢迎各位 **AKG N9 Hybrid** 机主汇报您的固件/版本兼容情况，或提出想要的新功能！
 
   - type: dropdown

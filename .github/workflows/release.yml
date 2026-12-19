@@ -51,12 +51,12 @@ jobs:
           $tag = "${{ github.ref_name }}"
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
 
-          $exe = "src-tauri/target/release/akg-studio.exe"
-          Copy-Item $exe "release-assets/AKG-Studio-$tag-windows-x64-portable.exe"
+          $exe = "src-tauri/target/release/akg-n9-hybrid-windows.exe"
+          Copy-Item $exe "release-assets/AKG-N9-Hybrid-for-Windows-$tag-windows-x64-portable.exe"
 
           $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($nsis) {
-            Copy-Item $nsis.FullName "release-assets/AKG-Studio-$tag-windows-x64-setup.exe"
+            Copy-Item $nsis.FullName "release-assets/AKG-N9-Hybrid-for-Windows-$tag-windows-x64-setup.exe"
           }
 
           $hashes = Get-ChildItem "release-assets/*" | ForEach-Object {

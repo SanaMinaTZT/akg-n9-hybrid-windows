@@ -208,13 +208,13 @@ fn acquire_single_instance_or_focus_existing() -> Option<windows_sys::Win32::Fou
         FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
-    let mutex_name: Vec<u16> = OsStr::new("Local\\AKG_Studio_SingleInstance_v1")
+    let mutex_name: Vec<u16> = OsStr::new("Local\\AKG_N9_Hybrid_Windows_SingleInstance_v1")
         .encode_wide()
         .chain(Some(0))
         .collect();
     let h = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
     if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = OsStr::new("AKG Studio • N9 Hybrid")
+        let title: Vec<u16> = OsStr::new("AKG N9 Hybrid for Windows")
             .encode_wide()
             .chain(Some(0))
             .collect();
@@ -470,17 +470,17 @@ fn show_connect_toast(app: &AppHandle, state: &DeviceState, toast_gen: &Arc<Atom
 fn build_tray_menu(app: &AppHandle, en: bool) -> tauri::Result<Menu<tauri::Wry>> {
     let (t_open, t_flyout, t_toast, t_quit) = if en {
         (
-            "Open AKG Studio Console",
+            "Open AKG N9 Hybrid for Windows",
             "Show Quick Flyout",
             "Preview Connection Toast",
-            "Quit AKG Studio",
+            "Quit AKG N9 Hybrid for Windows",
         )
     } else {
         (
-            "打开 AKG Studio 主控台",
+            "打开 AKG N9 Hybrid 主控台",
             "显示快捷悬浮窗",
             "预览连接动画弹窗",
-            "退出 AKG Studio",
+            "退出 AKG N9 Hybrid for Windows",
         )
     };
     let open_item = MenuItem::with_id(app, "open", t_open, true, None::<&str>)?;
@@ -510,9 +510,9 @@ fn update_tray_tooltip(app: &AppHandle, state: &DeviceState, en: bool) {
                 "AKG N9 Hybrid • 接收器待命 (耳机未开机)".to_string()
             }
         } else if en {
-            "AKG Studio • Connect 2.4GHz Dongle or Bluetooth".to_string()
+            "AKG N9 Hybrid for Windows • Connect 2.4GHz Dongle or Bluetooth".to_string()
         } else {
-            "AKG Studio • 未连接 (插 2.4GHz 接收器或连蓝牙)".to_string()
+            "AKG N9 Hybrid for Windows • 未连接 (插 2.4GHz 接收器或连蓝牙)".to_string()
         };
         let _ = tray.set_tooltip(Some(tip));
     }
@@ -1206,7 +1206,7 @@ fn main() {
 
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("AKG Studio • N9 Hybrid")
+                .tooltip("AKG N9 Hybrid for Windows")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -1440,5 +1440,5 @@ fn main() {
             preview_connect_toast,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running AKG Studio");
+        .expect("error while running AKG N9 Hybrid for Windows");
 }

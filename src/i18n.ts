@@ -1,7 +1,7 @@
 export type Lang = 'zh' | 'en';
 
-export const LANG_STORAGE_KEY = 'akg_studio_lang';
-export const COLOR_STORAGE_KEY = 'akg_studio_color';
+export const LANG_STORAGE_KEY = 'akg_n9_win_lang';
+export const COLOR_STORAGE_KEY = 'akg_n9_win_color';
 
 export function loadSavedLang(): Lang {
   try {
@@ -207,10 +207,10 @@ export const DICT = {
     flyoutSourceLabel: (src: string) =>
       `音源：${src === 'dongle' ? '2.4GHz 电脑' : src === 'bluetooth' ? '蓝牙设备' : '有线 AUX'}`,
     openConsole: '打开主控台',
-    openConsoleTip: '打开 AKG Studio 主控台',
+    openConsoleTip: '打开 AKG N9 Hybrid for Windows 主控台',
     toastBadge: '2.4GHz 已连接',
     toastBadgeBt: '蓝牙直连已连接',
-    toastClickTip: '点击打开 AKG Studio 主控台',
+    toastClickTip: '点击打开 AKG N9 Hybrid for Windows 主控台',
     // Live feedback toasts
     fbFocusOn: '已开启 2.4GHz 独占防抢占锁',
     fbFocusOff: '已关闭 2.4GHz 锁',
@@ -430,10 +430,10 @@ export const DICT = {
     flyoutSourceLabel: (src: string) =>
       `Source: ${src === 'dongle' ? '2.4GHz PC' : src === 'bluetooth' ? 'Bluetooth' : 'AUX'}`,
     openConsole: 'Open Console',
-    openConsoleTip: 'Open AKG Studio Console',
+    openConsoleTip: 'Open AKG N9 Hybrid for Windows',
     toastBadge: '2.4GHz CONNECTED',
     toastBadgeBt: 'BLUETOOTH CONNECTED',
-    toastClickTip: 'Click to open AKG Studio Console',
+    toastClickTip: 'Click to open AKG N9 Hybrid for Windows',
     // Live feedback toasts
     fbFocusOn: '2.4GHz Focus Lock enabled',
     fbFocusOff: '2.4GHz Focus Lock disabled',

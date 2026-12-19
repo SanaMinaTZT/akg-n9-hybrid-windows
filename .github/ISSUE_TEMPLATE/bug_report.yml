@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for testing **AKG Studio**! Please fill in the fields below so we can reproduce and fix your issue quickly.
-        感谢试用 **AKG Studio**！请尽量填写以下硬件与环境信息，方便快速定位与修复。
+        Thank you for testing **AKG N9 Hybrid for Windows**! Please fill in the fields below so we can reproduce and fix your issue quickly.
+        感谢试用 **AKG N9 Hybrid for Windows**！请尽量填写以下硬件与环境信息，方便快速定位与修复。
 
   - type: dropdown
     id: connection_mode
@@ -24,7 +24,7 @@ body:
   - type: input
     id: app_version
     attributes:
-      label: "AKG Studio Version / 软件版本"
+      label: "App Version / 软件版本"
       placeholder: "e.g. v0.2.0-beta (Setup or Portable)"
     validations:
       required: true
@@ -33,7 +33,7 @@ body:
     id: headset_fw
     attributes:
       label: "Headset Firmware & Region / 耳机固件版本与购买地区"
-      description: "Shown under the battery ring in AKG Studio (or in the official AKG mobile app)."
+      description: "Shown under the battery ring in AKG N9 Hybrid for Windows (or in the official AKG mobile app)."
       placeholder: "e.g. v3.9.0 (Global / AU / CN / US / EU)"
     validations:
       required: true

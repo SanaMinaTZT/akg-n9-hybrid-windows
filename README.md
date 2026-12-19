@@ -1,10 +1,10 @@
-# AKG Studio (Windows)
+# AKG N9 Hybrid for Windows
 
 **English** | [简体中文](README.zh-CN.md)
 
 > Unofficial open-source native Windows x64 desktop console for **AKG N9 Hybrid** — supporting **both 2.4GHz USB-C Dongle** (`VID_0ECB`, `PID_20D9` / `PID_20D8`) **and direct native Windows Bluetooth RFCOMM** (`Airoha_APP` SPP, no dongle required), built with **Tauri v2 (Rust + pure Win32 HID/Bluetooth + React/TypeScript)**.
 
-![AKG Studio Console](docs/screenshots/console-audio-en.png)
+![AKG N9 Hybrid for Windows Console](docs/screenshots/console-audio-en.png)
 
 <details>
 <summary>More Screenshots (Call &amp; Smart · Device &amp; Controls · Bluetooth Mode · System Tray Flyout)</summary>
@@ -55,9 +55,9 @@ Full local feature parity with the official AKG Headphones mobile app (excluding
 - **Verified on**: AKG N9 Hybrid (Global/AU unit) · Headset FW **`v3.9.0`** · 2.4GHz Dongle FW **`0.3.4`** · Windows 11 x64 — **both 2.4GHz USB-C HID and native Windows Bluetooth RFCOMM** tested live end-to-end (read + write + readback).
 - Because hardware verification has currently been performed on one unit &amp; firmware combination, **`v0.2.0-beta`** is published as a **Pre-release**.
 - **Feedback Channels**:
-  - **Report a Bug**: [Open a Bug Report](https://github.com/SanaMinaTZT/akg-studio/issues/new?template=bug_report.yml)
-  - **Firmware Compatibility &amp; Feature Requests**: [Submit Compatibility / Feature Report](https://github.com/SanaMinaTZT/akg-studio/issues/new?template=firmware_compat.yml)
-  - **General Q&amp;A &amp; Discussion**: [GitHub Discussions](https://github.com/SanaMinaTZT/akg-studio/discussions)
+  - **Report a Bug**: [Open a Bug Report](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=bug_report.yml)
+  - **Firmware Compatibility &amp; Feature Requests**: [Submit Compatibility / Feature Report](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=firmware_compat.yml)
+  - **General Q&amp;A &amp; Discussion**: [GitHub Discussions](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/discussions)
 - **Windows SmartScreen Note**: Release binaries are unsigned (standard for independent open-source projects), so Windows SmartScreen may show an "Unknown publisher" warning on first run. All official Release artifacts are built transparently from this repository's source code via **GitHub Actions** (with `SHA256SUMS.txt` included), or you can build locally from source below.
 
 ---

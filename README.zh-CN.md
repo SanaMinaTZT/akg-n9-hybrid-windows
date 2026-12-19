@@ -1,10 +1,10 @@
-# AKG Studio (Windows)
+# AKG N9 Hybrid for Windows
 
 [English](README.md) | **简体中文**
 
 > 专为 **AKG N9 Hybrid** 打造的第三方开源 Windows x64 原生桌面控制台——同时支持 **2.4GHz USB-C 接收器直连**（`VID_0ECB`、`PID_20D9` / `PID_20D8`）与 **Windows 原生蓝牙 RFCOMM 直连**（`Airoha_APP` SPP，无需插接收器），基于 **Tauri v2（Rust + 纯 Win32 HID/Bluetooth + React/TypeScript）** 构建。
 
-![AKG Studio 控制台（简体中文）](docs/screenshots/console-audio-zh.png)
+![AKG N9 Hybrid for Windows 控制台（简体中文）](docs/screenshots/console-audio-zh.png)
 
 <details>
 <summary>更多界面预览（蓝牙直连 · 托盘悬浮窗 · 通话与智能 · 设备与触控）</summary>
@@ -55,9 +55,9 @@
 - **已验证环境**：AKG N9 Hybrid（澳行/国际版）· 耳机固件 **`v3.9.0`** · 2.4GHz 接收器固件 **`0.3.4`** · Windows 11 x64 —— **2.4GHz USB-C HID 与 Windows 原生蓝牙 RFCOMM 双模均已完成端到端实机读写与回读验证**。
 - 由于目前仅在单台硬件与固件组合上完成实测，**`v0.2.0-beta`** 以**公开测试版（Pre-release）**形式发布。
 - **试用反馈渠道**：
-  - **提交 Bug 反馈**：[填写 Bug 反馈表](https://github.com/SanaMinaTZT/akg-studio/issues/new?template=bug_report.yml)
-  - **固件兼容打卡 / 功能建议**：[提交兼容性报告或功能建议](https://github.com/SanaMinaTZT/akg-studio/issues/new?template=firmware_compat.yml)
-  - **自由交流与答疑**：[GitHub Discussions 讨论区](https://github.com/SanaMinaTZT/akg-studio/discussions)
+  - **提交 Bug 反馈**：[填写 Bug 反馈表](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=bug_report.yml)
+  - **固件兼容打卡 / 功能建议**：[提交兼容性报告或功能建议](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/issues/new?template=firmware_compat.yml)
+  - **自由交流与答疑**：[GitHub Discussions 讨论区](https://github.com/SanaMinaTZT/akg-n9-hybrid-windows/discussions)
 - **Windows SmartScreen 提示说明**：独立开源项目的 Release 二进制文件未购买商业代码签名证书，首次运行可能弹出“未知发布者”提示。所有官方安装包均由 **GitHub Actions** 基于本仓库源码公开透明构建（随附 `SHA256SUMS.txt` 校验文件），也可按下方步骤自行从源码编译。
 
 ---

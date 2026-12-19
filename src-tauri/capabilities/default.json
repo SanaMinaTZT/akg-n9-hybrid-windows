@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for AKG Studio windows",
+  "description": "Default capabilities for AKG N9 Hybrid for Windows",
   "windows": ["main", "flyout", "toast"],
   "permissions": [
     "core:default",

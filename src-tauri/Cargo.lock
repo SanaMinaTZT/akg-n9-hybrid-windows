@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "akg-studio"
+name = "akg-n9-hybrid-windows"
 version = "0.2.0"
 dependencies = [
  "serde",

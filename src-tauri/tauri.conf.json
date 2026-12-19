@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AKG Studio",
+  "productName": "AKG N9 Hybrid for Windows",
   "version": "0.2.0",
-  "identifier": "com.openakg.studio",
+  "identifier": "com.openakg.n9hybrid.windows",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "AKG Studio • N9 Hybrid",
+        "title": "AKG N9 Hybrid for Windows",
         "width": 1080,
         "height": 730,
         "minWidth": 980,
